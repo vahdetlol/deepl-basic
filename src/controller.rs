@@ -1,3 +1,5 @@
+#[cfg(not(target_os = "linux"))]
+use crate::window::AppEvent;
 use crate::{
     account,
     appearance::Appearance,
@@ -6,13 +8,17 @@ use crate::{
     deepl,
     hotkey::HotkeyHandle,
     i18n::{self, UiStrings},
-    ipc::InstanceCommand,
+    ipc::{Instance, InstanceCommand},
     paste::PasteInjector,
-    tray::{TrayAction, TrayController},
+    tray::TrayAction,
 };
+#[cfg(target_os = "linux")]
+use std::sync::Condvar;
+#[cfg(not(target_os = "linux"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     future::Future,
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::runtime::Runtime;
@@ -44,16 +50,19 @@ pub struct AppSnapshot {
     pub focus_source: bool,
 }
 
+#[cfg(target_os = "linux")]
 struct WakeState {
     show_window: bool,
     quit: bool,
 }
 
+#[cfg(target_os = "linux")]
 struct WakeSignal {
     state: Mutex<WakeState>,
     cv: Condvar,
 }
 
+#[cfg(target_os = "linux")]
 impl WakeSignal {
     fn new() -> Self {
         Self {
@@ -140,13 +149,22 @@ pub struct AppController {
     state: Mutex<AppState>,
     clipboard: Arc<ClipboardBridge>,
     paste: Arc<PasteInjector>,
+    #[cfg(target_os = "linux")]
     wake: WakeSignal,
+    #[cfg(not(target_os = "linux"))]
+    proxy: winit::event_loop::EventLoopProxy<AppEvent>,
+    #[cfg(not(target_os = "linux"))]
+    quitting: AtomicBool,
     hotkey: Mutex<Option<Arc<HotkeyHandle>>>,
-    tray: Mutex<Option<TrayController>>,
+    #[cfg(target_os = "linux")]
+    tray: Mutex<Option<crate::tray::TrayController>>,
 }
 
 impl AppController {
-    pub fn new() -> anyhow::Result<Arc<Self>> {
+    pub fn new(
+        #[cfg(not(target_os = "linux"))] proxy: winit::event_loop::EventLoopProxy<AppEvent>,
+        instance: &mut Instance,
+    ) -> anyhow::Result<Arc<Self>> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -195,8 +213,14 @@ impl AppController {
             }),
             clipboard: ClipboardBridge::new(),
             paste: PasteInjector::new(),
+            #[cfg(target_os = "linux")]
             wake: WakeSignal::new(),
+            #[cfg(not(target_os = "linux"))]
+            proxy,
+            #[cfg(not(target_os = "linux"))]
+            quitting: AtomicBool::new(false),
             hotkey: Mutex::new(None),
+            #[cfg(target_os = "linux")]
             tray: Mutex::new(None),
         });
 
@@ -205,54 +229,76 @@ impl AppController {
             controller.restore_session(file);
         }
 
-        let tray = TrayController::spawn(
-            controller.runtime.handle(),
-            ui.tray_open.clone(),
-            ui.tray_capture.clone(),
-            ui.tray_quit.clone(),
-            {
-                let ctrl = Arc::clone(&controller);
-                Arc::new(move |action| ctrl.handle_tray_action(action))
-            },
-        );
-        *controller.tray.lock().unwrap() = Some(tray);
+        let ctrl = Arc::downgrade(&controller);
+        instance.listen(controller.runtime.handle(), move |cmd| {
+            if let Some(ctrl) = ctrl.upgrade() {
+                match cmd {
+                    InstanceCommand::Show => ctrl.show_window(),
+                    InstanceCommand::Translate => ctrl.trigger_explicit_capture(),
+                }
+            }
+        })?;
 
+        #[cfg(target_os = "linux")]
+        {
+            let ctrl = Arc::downgrade(&controller);
+            let tray = crate::tray::TrayController::spawn(
+                controller.runtime.handle(),
+                ui.tray_open.clone(),
+                ui.tray_capture.clone(),
+                ui.tray_quit.clone(),
+                Arc::new(move |action| {
+                    if let Some(ctrl) = ctrl.upgrade() {
+                        ctrl.handle_tray_action(action);
+                    }
+                }),
+            );
+            *controller.tray.lock().unwrap() = Some(tray);
+        }
+
+        let ctrl = Arc::downgrade(&controller);
         let hotkey = HotkeyHandle::spawn(
             controller.runtime.handle(),
             Arc::clone(&controller.clipboard),
-            {
-                let ctrl = Arc::clone(&controller);
-                Arc::new(move |text| ctrl.handle_double_copy(text))
-            },
+            Arc::new(move |text| {
+                if let Some(ctrl) = ctrl.upgrade() {
+                    ctrl.handle_double_copy(text);
+                }
+            }),
         );
         *controller.hotkey.lock().unwrap() = Some(hotkey);
-
-        crate::ipc::spawn_server(controller.runtime.handle(), {
-            let ctrl = Arc::clone(&controller);
-            Arc::new(move |cmd| match cmd {
-                InstanceCommand::Show => ctrl.show_window(),
-                InstanceCommand::Translate => ctrl.trigger_explicit_capture(),
-            })
-        });
 
         Ok(controller)
     }
 
     pub fn shutdown(&self) {
-        crate::ipc::cleanup_socket();
         self.clipboard.shutdown();
     }
 
     pub fn should_quit(&self) -> bool {
-        self.wake.should_quit()
+        #[cfg(target_os = "linux")]
+        return self.wake.should_quit();
+        #[cfg(not(target_os = "linux"))]
+        self.quitting.load(Ordering::Relaxed)
     }
 
     pub fn is_closing_for_transfer(&self) -> bool {
         self.state.lock().unwrap().pending_paste
     }
 
+    #[cfg(target_os = "linux")]
     pub fn wait_for_wakeup(&self) -> bool {
         self.wake.wait()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn window_requested(&self) -> bool {
+        self.state.lock().unwrap().bring_to_front
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    pub fn hotkey(&self) -> Arc<HotkeyHandle> {
+        Arc::clone(self.hotkey.lock().unwrap().as_ref().unwrap())
     }
 
     pub fn on_window_opened(
@@ -264,13 +310,11 @@ impl AppController {
         let mut st = self.state.lock().unwrap();
         st.appearance.apply(ctx);
         st.egui_ctx = Some(ctx.clone());
-        self.wake.clear_show();
     }
 
     pub fn on_window_closed(&self) {
         let mut st = self.state.lock().unwrap();
         st.egui_ctx = None;
-        st.bring_to_front = false;
         st.window_focused = false;
         st.can_transfer = false;
     }
@@ -304,19 +348,32 @@ impl AppController {
             let mut st = self.state.lock().unwrap();
             st.bring_to_front = true;
             st.focus_source = true;
-            self.wake.signal_show();
+            self.wake_window();
             if let Some(ctx) = &st.egui_ctx {
                 ctx.request_repaint();
             }
         }
     }
 
+    fn wake_window(&self) {
+        #[cfg(target_os = "linux")]
+        self.wake.signal_show();
+        #[cfg(not(target_os = "linux"))]
+        let _ = self.proxy.send_event(AppEvent::Wake);
+    }
+
     pub fn quit(&self) {
-        self.wake.signal_quit();
-        let ctx = self.state.lock().unwrap().egui_ctx.clone();
-        if let Some(ctx) = ctx {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            ctx.request_repaint();
+        #[cfg(target_os = "linux")]
+        {
+            self.wake.signal_quit();
+            if let Some(ctx) = &self.state.lock().unwrap().egui_ctx {
+                ctx.request_repaint();
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.quitting.store(true, Ordering::Relaxed);
+            let _ = self.proxy.send_event(AppEvent::Wake);
         }
     }
 
@@ -383,7 +440,7 @@ impl AppController {
                 st.focus_source = true;
                 st.bring_to_front = true;
             }
-            self.wake.signal_show();
+            self.wake_window();
             st.egui_ctx.clone()
         };
 
@@ -426,7 +483,7 @@ impl AppController {
                 Ok(res) => {
                     let hotkey = ctrl.hotkey.lock().unwrap().clone();
                     if let Some(hotkey) = hotkey {
-                        hotkey.wait_ctrl_released(Duration::from_millis(450)).await;
+                        hotkey.wait_copy_modifier_released(Duration::from_millis(450)).await;
                     }
                     let write_res = ctrl.clipboard.write_persistent(&res.text);
                     let paste_res = if write_res.is_ok() {
@@ -463,7 +520,7 @@ impl AppController {
                             st.error = Some(format!("{err:#}"));
                         }
                         st.bring_to_front = true;
-                        ctrl.wake.signal_show();
+                        ctrl.wake_window();
                         st.egui_ctx.clone()
                     };
                     if let Some(ctx) = ctx {
@@ -474,7 +531,7 @@ impl AppController {
         });
     }
 
-    fn handle_tray_action(self: &Arc<Self>, action: TrayAction) {
+    pub fn handle_tray_action(self: &Arc<Self>, action: TrayAction) {
         match action {
             TrayAction::ShowWindow => self.show_window(),
             TrayAction::TriggerCapture => self.trigger_explicit_capture(),
@@ -521,6 +578,7 @@ impl AppController {
     pub fn take_window_activation(&self) -> bool {
         let mut st = self.state.lock().unwrap();
         let activate = std::mem::take(&mut st.bring_to_front);
+        #[cfg(target_os = "linux")]
         if activate {
             self.wake.clear_show();
         }
@@ -670,6 +728,7 @@ impl AppController {
     }
 
     fn sync_tray_labels(&self, ui: &UiStrings) {
+        #[cfg(target_os = "linux")]
         if let Some(tray) = self.tray.lock().unwrap().as_ref() {
             tray.sync_labels(
                 self.runtime.handle(),
@@ -678,6 +737,8 @@ impl AppController {
                 ui.tray_quit.clone(),
             );
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (ui, self.proxy.send_event(AppEvent::TrayLabels));
     }
 
     pub fn set_target(self: &Arc<Self>, target: usize) {

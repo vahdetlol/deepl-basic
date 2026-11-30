@@ -104,7 +104,7 @@ impl ClipboardBridge {
                     return Ok(text);
                 }
                 anyhow::bail!(
-                    "Wayland background clipboard access is unavailable (COSMIC_DATA_CONTROL_ENABLED=1 is not set)."
+                    "This Wayland desktop does not expose the background clipboard. Paste into DeepL Basic directly."
                 );
             }
             return self.read_arboard();

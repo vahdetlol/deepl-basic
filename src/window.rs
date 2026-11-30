@@ -1,76 +1,163 @@
-use crate::{DeepLApp, controller::AppController, window_viewport};
+use crate::{
+    DeepLApp,
+    controller::AppController,
+    ipc::{Instance, InstanceCommand},
+    window_viewport,
+};
 use anyhow::{Context as _, Result};
-use egui::{Context, ViewportCommand, ViewportId};
+use egui::{
+    Context, ViewportCommand, ViewportId,
+    epaint::text::{FallbackRequest, FontProvider},
+};
 use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
+use egui_system_font_provider::SystemFontProvider;
 use raw_window_handle::HasDisplayHandle as _;
 use softbuffer::Surface;
-use std::{cell::RefCell, num::NonZeroU32, sync::Arc, time::Instant};
+use std::{
+    num::NonZeroU32,
+    sync::{Arc, OnceLock},
+    time::Instant,
+};
 use winit::{
     application::ApplicationHandler,
-    event::{StartCause, WindowEvent},
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, OwnedDisplayHandle},
-    platform::run_on_demand::EventLoopExtRunOnDemand,
+    event::WindowEvent,
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy, OwnedDisplayHandle},
     window::{Window, WindowId},
 };
 
-struct Repaint {
-    window_id: WindowId,
-    at: Instant,
+#[cfg(target_os = "linux")]
+use winit::{event::StartCause, platform::run_on_demand::EventLoopExtRunOnDemand};
+
+pub enum AppEvent {
+    #[cfg(not(target_os = "linux"))]
+    Wake,
+    Repaint {
+        window_id: WindowId,
+        at: Instant,
+    },
+    #[cfg(not(target_os = "linux"))]
+    Tray(crate::tray::TrayAction),
+    #[cfg(not(target_os = "linux"))]
+    TrayLabels,
 }
 
-thread_local! {
-    // Winit allows one event loop per process. Each opening gets a fresh window and surface.
-    static EVENT_LOOP: RefCell<Option<EventLoop<Repaint>>> = const { RefCell::new(None) };
-}
-
-pub fn run_window(controller: Arc<AppController>) -> Result<()> {
-    EVENT_LOOP.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.is_none() {
-            *slot = Some(EventLoop::with_user_event().build()?);
+#[cfg(target_os = "linux")]
+pub fn run(instance: &mut Instance, cmd: InstanceCommand, start_background: bool) -> Result<()> {
+    let controller = AppController::new(instance)?;
+    if cmd == InstanceCommand::Translate {
+        controller.trigger_explicit_capture();
+    }
+    let mut event_loop = None;
+    let mut show = !start_background;
+    let result = (|| -> Result<()> {
+        while !controller.should_quit() {
+            if show {
+                if event_loop.is_none() {
+                    event_loop = Some(EventLoop::with_user_event().build()?);
+                }
+                let event_loop = event_loop.as_mut().unwrap();
+                let mut app = WindowApp::new(Arc::clone(&controller), event_loop.create_proxy());
+                event_loop.run_app_on_demand(&mut app)?;
+                if let Some(err) = app.error {
+                    return Err(err);
+                }
+                controller.on_window_closed();
+                controller.run_pending_paste_if_any();
+            }
+            if !controller.wait_for_wakeup() {
+                break;
+            }
+            show = true;
         }
+        Ok(())
+    })();
+    controller.shutdown();
+    result
+}
 
-        let event_loop = slot.as_mut().unwrap();
-        let mut app = WindowApp {
-            controller,
-            proxy: event_loop.create_proxy(),
-            window: None,
-            closing: None,
-            destroyed: false,
-            error: None,
-        };
-        event_loop.run_app_on_demand(&mut app)?;
-        app.error.map_or(Ok(()), Err)
-    })
+#[cfg(not(target_os = "linux"))]
+pub fn run(instance: &mut Instance, cmd: InstanceCommand, start_background: bool) -> Result<()> {
+    let event_loop = EventLoop::with_user_event().build()?;
+    let proxy = event_loop.create_proxy();
+    let controller = AppController::new(proxy.clone(), instance)?;
+    if !start_background {
+        controller.show_window();
+    }
+    if cmd == InstanceCommand::Translate {
+        controller.trigger_explicit_capture();
+    }
+
+    let mut app = WindowApp::new(controller, proxy);
+    let result = event_loop.run_app(&mut app);
+    app.controller.shutdown();
+    result?;
+    app.error.map_or(Ok(()), Err)
 }
 
 struct WindowApp {
     controller: Arc<AppController>,
-    proxy: winit::event_loop::EventLoopProxy<Repaint>,
+    proxy: EventLoopProxy<AppEvent>,
     window: Option<WindowState>,
     closing: Option<WindowId>,
     destroyed: bool,
     error: Option<anyhow::Error>,
+    #[cfg(not(target_os = "linux"))]
+    tray: Option<crate::desktop::Tray>,
+    #[cfg(not(target_os = "linux"))]
+    keyboard: Option<crate::desktop::KeyboardWatcher>,
 }
 
-impl ApplicationHandler<Repaint> for WindowApp {
-    fn new_events(&mut self, event_loop: &ActiveEventLoop, _cause: StartCause) {
-        // Wayland flushes the destruction requests before the next iteration.
-        if self.destroyed {
-            event_loop.exit();
+impl WindowApp {
+    fn new(controller: Arc<AppController>, proxy: EventLoopProxy<AppEvent>) -> Self {
+        Self {
+            controller,
+            proxy,
+            window: None,
+            closing: None,
+            destroyed: false,
+            error: None,
+            #[cfg(not(target_os = "linux"))]
+            tray: None,
+            #[cfg(not(target_os = "linux"))]
+            keyboard: None,
         }
     }
 
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
-            return;
-        }
-
+    fn open_window(&mut self, event_loop: &ActiveEventLoop) {
         match WindowState::new(event_loop, &self.proxy, Arc::clone(&self.controller)) {
             Ok(window) => self.window = Some(window),
             Err(err) => {
                 self.error = Some(err);
                 event_loop.exit();
+            }
+        }
+    }
+}
+
+impl ApplicationHandler<AppEvent> for WindowApp {
+    #[cfg(target_os = "linux")]
+    fn new_events(&mut self, event_loop: &ActiveEventLoop, _cause: StartCause) {
+        // Let Wayland commit and flush the destruction requests before stopping the loop.
+        if self.destroyed {
+            event_loop.exit();
+        }
+    }
+
+    fn resumed(&mut self, _event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "linux")]
+        if self.window.is_none() && self.closing.is_none() {
+            self.open_window(_event_loop);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if self.tray.is_none() {
+                match crate::desktop::Tray::new(&self.proxy, &self.controller.snapshot().ui) {
+                    Ok(tray) => self.tray = Some(tray),
+                    Err(err) => eprintln!("Could not create the DeepL Basic tray icon: {err}"),
+                }
+            }
+            if self.keyboard.is_none() {
+                self.keyboard = crate::desktop::KeyboardWatcher::new(self.controller.hotkey());
             }
         }
     }
@@ -89,7 +176,8 @@ impl ApplicationHandler<Repaint> for WindowApp {
         };
 
         if matches!(event, WindowEvent::Destroyed) {
-            event_loop.exit();
+            self.window = None;
+            self.destroyed = true;
             return;
         }
 
@@ -125,26 +213,55 @@ impl ApplicationHandler<Repaint> for WindowApp {
         }
     }
 
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Repaint) {
-        if self.closing.is_none() && self.controller.should_quit() {
-            event_loop.exit();
-            return;
-        }
-        if let Some(window) = self
-            .window
-            .as_mut()
-            .filter(|window| window.native.id() == event.window_id)
-        {
-            // A hidden Wayland window can be waiting for a frame callback.
-            // Process activation without waiting for a redraw.
-            if self.controller.take_window_activation() {
-                activate(&window.native);
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
+        match event {
+            #[cfg(not(target_os = "linux"))]
+            AppEvent::Wake => {}
+            AppEvent::Repaint { window_id, at } => {
+                if let Some(window) = self
+                    .window
+                    .as_mut()
+                    .filter(|window| window.native.id() == window_id)
+                {
+                    window.repaint_at =
+                        Some(window.repaint_at.map_or(at, |previous| previous.min(at)));
+                }
             }
-            window.repaint_at = Some(window.repaint_at.map_or(event.at, |at| at.min(event.at)));
+            #[cfg(not(target_os = "linux"))]
+            AppEvent::Tray(action) => self.controller.handle_tray_action(action),
+            #[cfg(not(target_os = "linux"))]
+            AppEvent::TrayLabels => {
+                if let Some(tray) = &self.tray {
+                    tray.sync_labels(&self.controller.snapshot().ui);
+                }
+            }
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.controller.should_quit() {
+            event_loop.exit();
+            return;
+        }
+        #[cfg(not(target_os = "linux"))]
+        if self.destroyed {
+            self.destroyed = false;
+            self.closing = None;
+            self.controller.on_window_closed();
+            self.controller.run_pending_paste_if_any();
+        }
+
+        if let Some(window) = &self.window {
+            if self.controller.take_window_activation() {
+                activate(&window.native);
+                window.native.request_redraw();
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        if self.window.is_none() && self.closing.is_none() && self.controller.window_requested() {
+            self.open_window(event_loop);
+        }
+
         let mut flow = if self.destroyed {
             ControlFlow::Poll
         } else {
@@ -183,7 +300,7 @@ struct WindowState {
 impl WindowState {
     fn new(
         event_loop: &ActiveEventLoop,
-        proxy: &winit::event_loop::EventLoopProxy<Repaint>,
+        proxy: &EventLoopProxy<AppEvent>,
         controller: Arc<AppController>,
     ) -> Result<Self> {
         let ctx = Context::default();
@@ -215,12 +332,16 @@ impl WindowState {
         let proxy = proxy.clone();
         ctx.set_request_repaint_callback(move |info| {
             if let Some(at) = Instant::now().checked_add(info.delay) {
-                let _ = proxy.send_event(Repaint { window_id: id, at });
+                let _ = proxy.send_event(AppEvent::Repaint { window_id: id, at });
             }
         });
-        ctx.add_font_provider(Arc::new(
-            egui_system_font_provider::SystemFontProvider::new(),
-        ));
+        // Keep the system font catalogue out of memory until the bundled fonts miss a glyph.
+        let system_fonts = OnceLock::new();
+        ctx.add_font_provider(Arc::new(move |request: &FallbackRequest<'_>| {
+            system_fonts
+                .get_or_init(SystemFontProvider::new)
+                .font_for(request)
+        }));
         controller.on_window_opened(&ctx, native.display_handle().ok());
         if controller.take_window_activation() {
             activate(&native);

@@ -1,17 +1,20 @@
 use crate::clipboard::ClipboardBridge;
 use std::{
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-const DOUBLE_COPY_WINDOW: Duration = Duration::from_millis(650);
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub const DOUBLE_COPY_WINDOW: Duration = Duration::from_millis(650);
 const DEDUP_WINDOW: Duration = Duration::from_millis(750);
 
 pub struct HotkeyHandle {
+    #[cfg(target_os = "linux")]
     ctrl_held: AtomicBool,
+    #[cfg(not(target_os = "linux"))]
+    runtime: tokio::runtime::Handle,
     last_trigger: Mutex<Option<Instant>>,
     clipboard: Arc<ClipboardBridge>,
     on_double_copy: Arc<dyn Fn(Option<String>) + Send + Sync>,
@@ -24,7 +27,10 @@ impl HotkeyHandle {
         on_double_copy: Arc<dyn Fn(Option<String>) + Send + Sync>,
     ) -> Arc<Self> {
         let handle = Arc::new(Self {
+            #[cfg(target_os = "linux")]
             ctrl_held: AtomicBool::new(false),
+            #[cfg(not(target_os = "linux"))]
+            runtime: runtime.clone(),
             last_trigger: Mutex::new(None),
             clipboard,
             on_double_copy,
@@ -39,17 +45,37 @@ impl HotkeyHandle {
                 spawn_x11_watcher(Arc::clone(&handle));
             }
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = runtime;
-
         handle
     }
 
-    pub async fn wait_ctrl_released(&self, max_wait: Duration) {
+    pub async fn wait_copy_modifier_released(&self, max_wait: Duration) {
         let deadline = Instant::now() + max_wait;
-        while self.ctrl_held.load(Ordering::Relaxed) && Instant::now() < deadline {
+        while self.copy_modifier_held() && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
+    }
+
+    fn copy_modifier_held(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self.ctrl_held.load(Ordering::Relaxed);
+        #[cfg(not(target_os = "linux"))]
+        crate::desktop::copy_modifier_held()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn capture_after_copy(self: &Arc<Self>) {
+        let hotkey = Arc::clone(self);
+        self.runtime.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(45)).await;
+            let text = hotkey.clipboard.read_background().ok();
+            if text
+                .as_ref()
+                .is_some_and(|text| hotkey.clipboard.is_recent_self_write(text))
+            {
+                return;
+            }
+            hotkey.fire_if_new(text);
+        });
     }
 
     fn fire_if_new(&self, pre_read_text: Option<String>) {
