@@ -1,4 +1,4 @@
-use crate::{account::config_dir, appearance::Appearance, deepl};
+use crate::{account::config_dir, appearance::Appearance, config::TransferMode, deepl};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -8,15 +8,18 @@ use std::{
     pin::Pin,
 };
 
-const CORE_COUNT: usize = 41;
+const CORE_COUNT: usize = 46;
 
-/// All user-facing interface strings, defaulting to English and translatable via DeepL.
 #[derive(Clone, Debug)]
 pub struct UiStrings {
     pub settings: String,
     pub appearance: String,
     pub language: String,
     pub english: String,
+    pub ctrl_cc_menu: String,
+    pub mode_popup: String,
+    pub mode_direct: String,
+    pub mode_off: String,
     pub sign_out: String,
     pub quit: String,
     pub connect_heading: String,
@@ -33,6 +36,7 @@ pub struct UiStrings {
     pub paste: String,
     pub paste_tooltip: String,
     pub source_hint: String,
+    pub source_hint_transfer: String,
     pub target_tooltip: String,
     pub copy: String,
     pub copied: String,
@@ -70,6 +74,10 @@ impl UiStrings {
             appearance: "Appearance".into(),
             language: "Language".into(),
             english: "English".into(),
+            ctrl_cc_menu: "Ctrl+C+C".into(),
+            mode_popup: "Open window".into(),
+            mode_direct: "Replace directly in background".into(),
+            mode_off: "Off".into(),
             sign_out: "Sign out of this device".into(),
             quit: "Quit DeepL Basic".into(),
             connect_heading: "Connect your DeepL account".into(),
@@ -85,7 +93,9 @@ impl UiStrings {
             clear: "Clear".into(),
             paste: "Paste".into(),
             paste_tooltip: "Read text from clipboard or selection and translate".into(),
-            source_hint: "Type or paste text… (Enter: Transfer, Shift+Enter: New line)".into(),
+            source_hint: "Type or paste text…".into(),
+            source_hint_transfer: "Type or paste text… (Enter: Transfer, Shift+Enter: New line)"
+                .into(),
             target_tooltip: "Translation language".into(),
             copy: "Copy".into(),
             copied: "Copied".into(),
@@ -126,6 +136,14 @@ impl UiStrings {
         }
     }
 
+    pub fn transfer_mode_name(&self, mode: TransferMode) -> &str {
+        match mode {
+            TransferMode::Popup => &self.mode_popup,
+            TransferMode::DirectReplace => &self.mode_direct,
+            TransferMode::Disabled => &self.mode_off,
+        }
+    }
+
     pub fn target_language_name(&self, index: usize) -> &str {
         self.target_languages
             .get(index)
@@ -139,6 +157,10 @@ impl UiStrings {
             self.appearance.as_str(),
             self.language.as_str(),
             self.english.as_str(),
+            self.ctrl_cc_menu.as_str(),
+            self.mode_popup.as_str(),
+            self.mode_direct.as_str(),
+            self.mode_off.as_str(),
             self.sign_out.as_str(),
             self.quit.as_str(),
             self.connect_heading.as_str(),
@@ -155,6 +177,7 @@ impl UiStrings {
             self.paste.as_str(),
             self.paste_tooltip.as_str(),
             self.source_hint.as_str(),
+            self.source_hint_transfer.as_str(),
             self.target_tooltip.as_str(),
             self.copy.as_str(),
             self.copied.as_str(),
@@ -197,6 +220,10 @@ impl UiStrings {
             appearance: next(),
             language: next(),
             english: next(),
+            ctrl_cc_menu: next(),
+            mode_popup: next(),
+            mode_direct: next(),
+            mode_off: next(),
             sign_out: next(),
             quit: next(),
             connect_heading: next(),
@@ -213,6 +240,7 @@ impl UiStrings {
             paste: next(),
             paste_tooltip: next(),
             source_hint: next(),
+            source_hint_transfer: next(),
             target_tooltip: next(),
             copy: next(),
             copied: next(),
@@ -253,7 +281,6 @@ impl UiStrings {
     }
 }
 
-/// Translates every interface string from English into `target_code` via DeepL.
 pub async fn translate_ui(translator: &deepl::Translator, target_code: &str) -> Result<UiStrings> {
     let base = UiStrings::english();
     let all = base.as_vec();

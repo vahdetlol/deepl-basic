@@ -4,7 +4,6 @@ use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use crate::config::AppConfig;
 
-/// Injects a paste keystroke (`Ctrl+V`) into the currently focused window.
 #[derive(Default)]
 pub struct PasteInjector {
     #[cfg(target_os = "linux")]
@@ -82,7 +81,6 @@ impl PasteInjector {
                     .build()
                     .context("Could not open /dev/uinput")?;
                 *guard = Some(device);
-                // Give the compositor/libinput a moment to register the new virtual keyboard.
                 std::thread::sleep(std::time::Duration::from_millis(90));
             }
             let device = guard

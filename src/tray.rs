@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-/// User actions emitted from the system tray icon or context menu.
 #[derive(Clone, Copy, Debug)]
 pub enum TrayAction {
     ShowWindow,

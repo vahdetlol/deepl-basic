@@ -14,7 +14,6 @@ struct FallbackFont {
 
 static LOADED_FALLBACKS: OnceLock<Vec<FallbackFont>> = OnceLock::new();
 
-/// Installs default egui fonts together with system Unicode, CJK, and RTL fallback fonts.
 pub fn install(ctx: &egui::Context) {
     let fallbacks = LOADED_FALLBACKS.get_or_init(load_system_fallbacks);
     if fallbacks.is_empty() {
@@ -57,7 +56,6 @@ fn load_system_fallbacks() -> Vec<FallbackFont> {
             loader.try_fc_match("sans-serif");
         }
 
-        // Index 2 in NotoSansCJK-Regular.ttc is Simplified Chinese (also covers TC, JP, KR).
         let cjk_ok = loader.try_any(&[
             ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 2),
             ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 0),
