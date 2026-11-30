@@ -256,6 +256,7 @@ impl AppController {
     ) {
         self.wake.clear_show();
         self.clipboard.attach_display(display);
+        crate::fonts::install(ctx);
         let mut st = self.state.lock().unwrap();
         st.appearance.apply(ctx);
         st.egui_ctx = Some(ctx.clone());
