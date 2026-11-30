@@ -6,6 +6,7 @@ mod clipboard;
 mod config;
 mod controller;
 mod deepl;
+mod fonts;
 mod hotkey;
 mod i18n;
 mod ipc;
