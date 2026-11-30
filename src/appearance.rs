@@ -1,5 +1,5 @@
 use crate::account::config_dir;
-use eframe::egui::{self, Color32, ThemePreference};
+use egui::{self, Color32, ThemePreference};
 use std::{
     fs,
     io::{self, Write},
@@ -72,8 +72,11 @@ impl Appearance {
             v.extreme_bg_color = rgb(field);
             v.text_edit_bg_color = Some(rgb(field));
             v.hyperlink_color = rgb(accent);
+            v.text_options.subpixel_binning = false;
+            v.text_cursor.blink = false;
             v.selection.stroke.color = rgb(accent);
             v.selection.bg_fill = rgb(base).lerp_to_gamma(rgb(accent), 0.33);
+            style.animation_time = 0.0;
             style.spacing.item_spacing = egui::vec2(10.0, 6.0);
             style.spacing.button_padding = egui::vec2(8.0, 4.0);
             style.spacing.interact_size.y = 30.0;

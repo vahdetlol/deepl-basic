@@ -6,26 +6,28 @@ mod clipboard;
 mod config;
 mod controller;
 mod deepl;
-mod fonts;
 mod hotkey;
 mod i18n;
 mod ipc;
+#[cfg(target_os = "linux")]
+mod linux_window;
 mod logo;
 mod paste;
 mod tray;
 
 use appearance::Appearance;
-use config::TransferMode;
+use config::{CloseAction, TransferMode};
 use controller::{AppController, AppSnapshot, PendingKind};
-use eframe::egui::{self, Align, Button, Frame, Layout, RichText, ScrollArea, TextEdit};
-use std::{f32::consts::FRAC_PI_4, sync::Arc, time::Duration};
+use egui::{self, Align, Button, Frame, Layout, RichText, ScrollArea, TextEdit, util::undoer};
+use std::{sync::Arc, time::Duration};
 
 struct DeepLApp {
     controller: Arc<AppController>,
     source_draft: String,
     last_source_rev: u64,
-    logo_texture: Option<egui::TextureHandle>,
-    logo_dark_mode: Option<bool>,
+    ask_close: bool,
+    close_error: Option<String>,
+    closing_to_background: bool,
 }
 
 impl DeepLApp {
@@ -33,40 +35,15 @@ impl DeepLApp {
         let snap = controller.snapshot();
         Self {
             controller,
-            source_draft: snap.source,
+            source_draft: (*snap.source).clone(),
             last_source_rev: snap.source_rev,
-            logo_texture: None,
-            logo_dark_mode: None,
+            ask_close: false,
+            close_error: None,
+            closing_to_background: false,
         }
-    }
-
-    fn ensure_logo_texture(&mut self, ui: &egui::Ui) -> &egui::TextureHandle {
-        let dark = ui.visuals().dark_mode;
-        if self.logo_texture.is_none() || self.logo_dark_mode != Some(dark) {
-            let fg = if dark {
-                ui.visuals().strong_text_color()
-            } else {
-                egui::Color32::BLACK
-            };
-            let tex = ui.ctx().load_texture(
-                "deepl_basic_logo",
-                logo::ui_color_image(fg),
-                egui::TextureOptions::LINEAR,
-            );
-            self.logo_texture = Some(tex);
-            self.logo_dark_mode = Some(dark);
-        }
-        self.logo_texture.as_ref().expect("logo texture initialized")
     }
 
     fn sign_in(&mut self, ui: &mut egui::Ui, snap: &AppSnapshot) {
-        let logo_tex = self.ensure_logo_texture(ui).clone();
-        ui.add(
-            egui::Image::new(&logo_tex)
-                .fit_to_exact_size(egui::vec2(38.0, 38.0))
-                .alt_text("DeepL Basic"),
-        );
-        ui.add_space(8.0);
         ui.heading(&snap.ui.connect_heading);
         ui.label(&snap.ui.connect_subtitle);
         ui.add_space(10.0);
@@ -82,10 +59,9 @@ impl DeepLApp {
                     self.controller.set_remember(remember);
                 }
             }
-            let button = Button::new(
-                RichText::new(&snap.ui.sign_in).color(ui.visuals().panel_fill),
-            )
-            .fill(ui.visuals().hyperlink_color);
+            let button =
+                Button::new(RichText::new(&snap.ui.sign_in).color(ui.visuals().panel_fill))
+                    .fill(ui.visuals().hyperlink_color);
             if ui.add(button).clicked() {
                 self.controller.login();
             } else if snap.has_saved_session {
@@ -106,11 +82,8 @@ impl DeepLApp {
         }
     }
 
-    fn settings_logo(&mut self, ui: &mut egui::Ui, snap: &AppSnapshot) {
-        let button = Button::new("")
-            .min_size(egui::vec2(28.0, 28.0))
-            .frame_when_inactive(false);
-        let (response, _) = egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
+    fn settings(&mut self, ui: &mut egui::Ui, snap: &AppSnapshot) {
+        ui.menu_button(&snap.ui.settings, |ui| {
             ui.menu_button(&snap.ui.appearance, |ui| {
                 for theme in Appearance::ALL {
                     if ui
@@ -142,16 +115,11 @@ impl DeepLApp {
                             let selected = snap.config.ui_lang.eq_ignore_ascii_case(lang.code);
                             let label = snap.ui.target_language_name(index);
                             let resp = ui
-                                .add_enabled(
-                                    snap.connected,
-                                    Button::selectable(selected, label),
-                                )
+                                .add_enabled(snap.connected, Button::selectable(selected, label))
                                 .on_disabled_hover_text(&snap.ui.sign_in_required_for_lang);
                             if resp.clicked() {
-                                self.controller.set_ui_language(
-                                    lang.code.to_owned(),
-                                    label.to_owned(),
-                                );
+                                self.controller
+                                    .set_ui_language(lang.code.to_owned(), label.to_owned());
                                 ui.close();
                             }
                         }
@@ -173,6 +141,23 @@ impl DeepLApp {
                 }
             });
 
+            ui.menu_button("Close button", |ui| {
+                for action in CloseAction::CHOICES {
+                    if ui
+                        .selectable_label(snap.config.close_action == action, action.label())
+                        .clicked()
+                    {
+                        self.save_close_action(action);
+                        if self.close_error.is_none() {
+                            ui.close();
+                        }
+                    }
+                }
+                if let Some(error) = &self.close_error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+            });
+
             ui.separator();
             if snap.connected && ui.button(&snap.ui.sign_out).clicked() {
                 self.controller.disconnect();
@@ -183,24 +168,25 @@ impl DeepLApp {
                 ui.close();
             }
         });
-
-        let color = ui.style().interact(&response).text_color();
-        paint_gear_icon(ui.painter(), response.rect.center(), color);
-        response.on_hover_text(&snap.ui.settings);
     }
 
     fn source_pane(&mut self, ui: &mut egui::Ui, height: f32, snap: &AppSnapshot) {
         let mut changed = false;
         let title = ui
             .horizontal(|ui| {
-                let label = ui.strong(snap.detected_source_lang.as_deref().map_or_else(
-                    || snap.ui.auto_detect.clone(),
-                    |lang| format!("{} · {lang}", snap.ui.detected),
-                ));
+                let label = ui.strong(
+                    snap.result
+                        .as_ref()
+                        .and_then(|result| result.detected_source_lang.as_deref())
+                        .map_or_else(
+                            || snap.ui.auto_detect.clone(),
+                            |lang| format!("{} · {lang}", snap.ui.detected),
+                        ),
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if !self.source_draft.is_empty() {
                         if quiet_button(ui, &snap.ui.clear).clicked() {
-                            self.source_draft.clear();
+                            self.source_draft = String::new();
                             changed = true;
                         }
                     } else if quiet_button(ui, &snap.ui.paste)
@@ -225,10 +211,19 @@ impl DeepLApp {
             &snap.ui.source_hint
         };
         let response = editor(ui, "source", height, |ui| {
+            let id = egui::Id::unique("source_editor");
+            if TextEdit::load_state(ui.ctx(), id).is_none() {
+                let mut state = egui::text_edit::TextEditState::default();
+                state.set_undoer(undoer::Undoer::with_settings(undoer::Settings {
+                    max_undos: 16,
+                    ..Default::default()
+                }));
+                TextEdit::store_state(ui.ctx(), id, state);
+            }
             ui.add(
                 TextEdit::multiline(&mut self.source_draft)
+                    .id(id)
                     .hint_text(hint)
-                    .font(egui::FontId::proportional(19.0))
                     .frame(Frame::NONE)
                     .desired_width(f32::INFINITY)
                     .min_size(egui::vec2(0.0, height))
@@ -239,7 +234,7 @@ impl DeepLApp {
 
         if snap.focus_source {
             response.request_focus();
-            self.controller.clear_window_flags(true, false);
+            self.controller.clear_source_focus();
         }
 
         if response.changed() || changed {
@@ -271,11 +266,10 @@ impl DeepLApp {
         });
 
         editor(ui, "output", height, |ui| {
-            if let Some(result_text) = &snap.result_text {
-                let mut text = result_text.as_str();
+            if let Some(result) = &snap.result {
+                let mut text = result.text.as_str();
                 ui.add(
                     TextEdit::multiline(&mut text)
-                        .font(egui::FontId::proportional(19.0))
                         .frame(Frame::NONE)
                         .desired_width(f32::INFINITY)
                         .return_key(None),
@@ -286,7 +280,7 @@ impl DeepLApp {
                 } else {
                     &snap.ui.translation
                 };
-                ui.label(RichText::new(hint).size(19.0).weak());
+                ui.weak(hint);
             }
         });
     }
@@ -321,7 +315,7 @@ impl DeepLApp {
             };
             if ui
                 .add_enabled(
-                    snap.result_text.is_some(),
+                    snap.result.is_some(),
                     Button::new(copy_label).frame_when_inactive(false),
                 )
                 .clicked()
@@ -377,22 +371,11 @@ impl DeepLApp {
         }
         if enter_transfer && !self.source_draft.trim().is_empty() {
             self.controller.request_transfer(ui.ctx());
-        } else if (retry || cmd_submit) && snap.pending.is_none() && snap.result_text.is_none() {
+        } else if (retry || cmd_submit) && snap.pending.is_none() && snap.result.is_none() {
             self.controller.schedule_immediate_translation();
         }
         self.controller.tick(ui.ctx());
     }
-}
-
-fn paint_gear_icon(painter: &egui::Painter, center: egui::Pos2, color: egui::Color32) {
-    let tooth_stroke = egui::Stroke::new(2.2, color);
-    for i in 0..8 {
-        let angle = (i as f32) * FRAC_PI_4;
-        let dir = egui::vec2(angle.cos(), angle.sin());
-        painter.line_segment([center + dir * 5.2, center + dir * 8.2], tooth_stroke);
-    }
-    painter.circle_stroke(center, 5.2, egui::Stroke::new(2.0, color));
-    painter.circle_stroke(center, 2.0, egui::Stroke::new(1.6, color));
 }
 
 fn editor<R>(
@@ -422,44 +405,81 @@ fn quiet_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add(Button::new(label).frame_when_inactive(false))
 }
 
-impl eframe::App for DeepLApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+impl DeepLApp {
+    fn save_close_action(&mut self, action: CloseAction) {
+        self.close_error = self
+            .controller
+            .set_close_action(action)
+            .err()
+            .map(|err| format!("Could not save close preference. {err}"));
+    }
+
+    fn apply_close_action(&mut self, ctx: &egui::Context, action: CloseAction) {
+        match action {
+            CloseAction::Ask => self.ask_close = true,
+            CloseAction::Background => {
+                self.closing_to_background = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            CloseAction::Quit => self.controller.quit(),
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui) {
         let focused = ui.ctx().input(|i| i.focused);
         self.controller.set_window_focused(focused);
         self.controller.tick_clipboard_pull_on_focus(focused);
 
         let snap = self.controller.snapshot();
+        if ui.input(|input| input.viewport().close_requested())
+            && !self.closing_to_background
+            && !self.controller.should_quit()
+            && !self.controller.is_closing_for_transfer()
+        {
+            if snap.config.close_action == CloseAction::Ask {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            self.apply_close_action(ui.ctx(), snap.config.close_action);
+        }
+        if self.ask_close {
+            egui::Modal::new(egui::Id::unique("close_action_dialog")).show(ui.ctx(), |ui| {
+                ui.heading("What should the close button do?");
+                ui.label("Your choice is saved in Settings → Close button.");
+                if let Some(error) = &self.close_error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+                for action in CloseAction::CHOICES {
+                    if ui.button(action.label()).clicked() {
+                        self.save_close_action(action);
+                        if self.close_error.is_none() {
+                            self.ask_close = false;
+                            self.apply_close_action(ui.ctx(), action);
+                        }
+                    }
+                }
+                if ui.button(&snap.ui.cancel).clicked() {
+                    self.close_error = None;
+                    self.ask_close = false;
+                }
+            });
+        }
         if snap.source_rev != self.last_source_rev {
-            self.source_draft = snap.source.clone();
+            self.source_draft.clone_from(snap.source.as_ref());
             self.last_source_rev = snap.source_rev;
         }
-        if snap.bring_to_front {
+        #[cfg(not(target_os = "linux"))]
+        if self.controller.take_window_activation() {
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
-            self.controller.clear_window_flags(false, true);
         }
 
-        egui::Panel::top("top_bar")
-            .frame(
-                Frame::new()
-                    .fill(ui.visuals().panel_fill)
-                    .inner_margin(egui::Margin::symmetric(14, 6)),
-            )
-            .show(ui, |ui| {
-                let logo_tex = self.ensure_logo_texture(ui).clone();
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::Image::new(&logo_tex)
-                            .fit_to_exact_size(egui::vec2(22.0, 22.0))
-                            .alt_text("DeepL Basic"),
-                    );
-                    ui.strong("DeepL Basic");
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        self.settings_logo(ui, &snap);
-                    });
-                });
+        egui::Panel::top("top_bar").show(ui, |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.settings(ui, &snap);
             });
+        });
 
         if snap.connected && snap.ui_translating.is_none() {
             egui::Panel::bottom("action_bar")
@@ -482,33 +502,14 @@ impl eframe::App for DeepLApp {
             .show(ui, |ui| {
                 let height = ui.available_height();
                 if let Some(target_name) = &snap.ui_translating {
-                    ui.add_space(((height - 80.0) * 0.4).max(0.0));
-                    ui.vertical_centered(|ui| {
-                        ui.spinner();
-                        ui.add_space(10.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "{} ({target_name})",
-                                snap.ui.translating_ui
-                            ))
-                            .size(17.0),
-                        );
-                    });
+                    ui.label(format!("{} ({target_name})", snap.ui.translating_ui));
                     return;
                 }
 
                 ScrollArea::vertical().id_salt("page").show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     if !snap.connected {
-                        ui.add_space(((height - 340.0) * 0.36).max(0.0));
-                        ui.vertical_centered(|ui| {
-                            let width = ui.available_width().min(424.0);
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(width, 0.0),
-                                Layout::top_down(Align::Min),
-                                |ui| self.sign_in(ui, &snap),
-                            );
-                        });
+                        self.sign_in(ui, &snap);
                     } else {
                         ui.set_max_height(height);
                         self.workspace(ui, &snap);
@@ -518,13 +519,34 @@ impl eframe::App for DeepLApp {
     }
 }
 
+fn window_viewport() -> egui::ViewportBuilder {
+    egui::ViewportBuilder::default()
+        .with_title("DeepL Basic")
+        .with_inner_size([700.0, 440.0])
+        .with_min_inner_size([340.0, 380.0])
+        .with_app_id("deepl-basic")
+        .with_icon(Arc::new(logo::window_icon()))
+}
+
+#[cfg(not(target_os = "linux"))]
+impl eframe::App for DeepLApp {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        input.max_texture_side = Some(input.max_texture_side.unwrap_or(4096).min(4096));
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.ui(ui);
+    }
+}
+
+#[cfg(target_os = "linux")]
+use linux_window::run_window;
+
+#[cfg(not(target_os = "linux"))]
 fn run_window(controller: Arc<AppController>) -> eframe::Result {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([840.0, 510.0])
-            .with_min_inner_size([340.0, 380.0])
-            .with_app_id("deepl-basic")
-            .with_icon(Arc::new(logo::window_icon())),
+        viewport: window_viewport(),
+        dithering: false,
         ..Default::default()
     };
     eframe::run_native(
@@ -557,7 +579,9 @@ fn main() -> anyhow::Result<()> {
             break;
         }
         if show_next {
-            let _ = run_window(Arc::clone(&controller));
+            if let Err(err) = run_window(Arc::clone(&controller)) {
+                eprintln!("Could not run the DeepL Basic window: {err}");
+            }
             controller.on_window_closed();
             controller.run_pending_paste_if_any();
             if controller.should_quit() {

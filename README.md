@@ -23,7 +23,7 @@ cargo build --release --locked
 ./target/release/deepl-basic
 ```
 
-Derlenmiş dosya Rust kurulumu gerektirmez. Linux’ta X11 veya Wayland masaüstü oturumu ve OpenGL destekli bir sürücü gerekir. Giriş için bir tarayıcı ve internet bağlantısı gerekir.
+Derlenmiş dosya Rust kurulumu gerektirmez. Linux’ta pencere X11 veya Wayland üzerinde yazılımsal olarak çizilir. Sistem yazı tiplerinin bulunması için Fontconfig kullanılır. Giriş için bir tarayıcı ve internet bağlantısı gerekir.
 
 ### Masaüstü ikonu (Linux / Wayland)
 

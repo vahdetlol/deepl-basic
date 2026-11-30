@@ -32,9 +32,42 @@ impl TransferMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CloseAction {
+    #[default]
+    Ask,
+    Background,
+    Quit,
+}
+
+impl CloseAction {
+    pub const CHOICES: [Self; 2] = [Self::Background, Self::Quit];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ask => "Choose on first close",
+            Self::Background => "Keep running in background",
+            Self::Quit => "Quit DeepL Basic",
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Background => "background",
+            Self::Quit => "quit",
+        }
+    }
+
+    pub fn save(self) -> io::Result<()> {
+        write_atomic("close_action", self.id().as_bytes())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AppConfig {
     pub target: usize,
+    pub close_action: CloseAction,
     pub ui_lang: String,
     pub transfer_mode: TransferMode,
     pub remote_desktop_token: Option<String>,
@@ -44,6 +77,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             target: 0,
+            close_action: CloseAction::Ask,
             ui_lang: "EN".to_owned(),
             transfer_mode: TransferMode::Popup,
             remote_desktop_token: None,
@@ -69,7 +103,14 @@ impl AppConfig {
         if let Some(mode) = read_trimmed("transfer_mode") {
             config.transfer_mode = TransferMode::from_id(&mode);
         }
-        config.remote_desktop_token = read_trimmed("remote_desktop_token").filter(|s| !s.is_empty());
+        if let Some(action) = read_trimmed("close_action") {
+            config.close_action = CloseAction::CHOICES
+                .into_iter()
+                .find(|choice| choice.id() == action)
+                .unwrap_or_default();
+        }
+        config.remote_desktop_token =
+            read_trimmed("remote_desktop_token").filter(|s| !s.is_empty());
         config
     }
 

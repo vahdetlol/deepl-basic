@@ -112,11 +112,13 @@ fn spawn_evdev_watcher(runtime: &tokio::runtime::Handle, handle: Arc<HotkeyHandl
                             match code {
                                 KeyCode::KEY_LEFTCTRL => {
                                     left_ctrl = value != 0;
-                                    h.ctrl_held.store(left_ctrl || right_ctrl, Ordering::Relaxed);
+                                    h.ctrl_held
+                                        .store(left_ctrl || right_ctrl, Ordering::Relaxed);
                                 }
                                 KeyCode::KEY_RIGHTCTRL => {
                                     right_ctrl = value != 0;
-                                    h.ctrl_held.store(left_ctrl || right_ctrl, Ordering::Relaxed);
+                                    h.ctrl_held
+                                        .store(left_ctrl || right_ctrl, Ordering::Relaxed);
                                 }
                                 KeyCode::KEY_C if value == 1 => {
                                     if left_ctrl || right_ctrl {
@@ -162,6 +164,7 @@ fn spawn_evdev_watcher(runtime: &tokio::runtime::Handle, handle: Arc<HotkeyHandl
 
 #[cfg(target_os = "linux")]
 fn spawn_wayland_watcher(handle: Arc<HotkeyHandle>) {
+    use crate::clipboard::text_fingerprint;
     use wayland_client::{
         Connection, Dispatch, QueueHandle, event_created_child,
         globals::{GlobalListContents, registry_queue_init},
@@ -180,7 +183,7 @@ fn spawn_wayland_watcher(handle: Arc<HotkeyHandle>) {
 
     struct WatchState {
         handle: Arc<HotkeyHandle>,
-        last_copy: Option<(String, Instant)>,
+        last_copy: Option<(u64, Instant)>,
         primed: bool,
     }
 
@@ -200,14 +203,15 @@ fn spawn_wayland_watcher(handle: Arc<HotkeyHandle>) {
                 return;
             }
             let now = Instant::now();
-            if let Some((prev_text, prev_at)) = &self.last_copy
+            let fingerprint = text_fingerprint(&text);
+            if let Some((prev_fingerprint, prev_at)) = &self.last_copy
                 && now.duration_since(*prev_at) <= DOUBLE_COPY_WINDOW
-                && *prev_text == text
+                && *prev_fingerprint == fingerprint
             {
                 self.last_copy = None;
                 self.handle.fire_if_new(Some(text));
             } else {
-                self.last_copy = Some((text, now));
+                self.last_copy = Some((fingerprint, now));
             }
         }
     }
@@ -387,6 +391,7 @@ fn spawn_wayland_watcher(handle: Arc<HotkeyHandle>) {
 
 #[cfg(target_os = "linux")]
 fn spawn_x11_watcher(handle: Arc<HotkeyHandle>) {
+    use crate::clipboard::text_fingerprint;
     use x11rb::connection::Connection as _;
     use x11rb::protocol::{
         Event,
@@ -443,11 +448,11 @@ fn spawn_x11_watcher(handle: Arc<HotkeyHandle>) {
             let key_c = find_kc(0x0063);
             let _ = conn.flush();
 
-            let mut last_copy: Option<(String, Instant)> = None;
+            let mut last_copy: Option<(u64, Instant)> = None;
             let mut watch_until: Option<Instant> = None;
             let mut prev_c_down = true;
 
-            let handle_selection = |last_copy: &mut Option<(String, Instant)>,
+            let handle_selection = |last_copy: &mut Option<(u64, Instant)>,
                                     watch_until: &mut Option<Instant>,
                                     prev_c_down: &mut bool| {
                 let Ok(text) = handle.clipboard.read_background() else {
@@ -457,15 +462,16 @@ fn spawn_x11_watcher(handle: Arc<HotkeyHandle>) {
                     return;
                 }
                 let now = Instant::now();
-                if let Some((prev_text, prev_at)) = last_copy
+                let fingerprint = text_fingerprint(&text);
+                if let Some((prev_fingerprint, prev_at)) = last_copy
                     && now.duration_since(*prev_at) <= DOUBLE_COPY_WINDOW
-                    && *prev_text == text
+                    && *prev_fingerprint == fingerprint
                 {
                     *last_copy = None;
                     *watch_until = None;
                     handle.fire_if_new(Some(text));
                 } else {
-                    *last_copy = Some((text, now));
+                    *last_copy = Some((fingerprint, now));
                     *watch_until = Some(now + DOUBLE_COPY_WINDOW);
                     *prev_c_down = true;
                 }

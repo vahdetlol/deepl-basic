@@ -2,7 +2,7 @@ use crate::{
     account,
     appearance::Appearance,
     clipboard::ClipboardBridge,
-    config::{AppConfig, TransferMode},
+    config::{AppConfig, CloseAction, TransferMode},
     deepl,
     hotkey::HotkeyHandle,
     i18n::{self, UiStrings},
@@ -10,7 +10,6 @@ use crate::{
     paste::PasteInjector,
     tray::{TrayAction, TrayController},
 };
-use eframe::egui;
 use std::{
     future::Future,
     sync::{Arc, Condvar, Mutex},
@@ -31,12 +30,11 @@ pub struct AppSnapshot {
     pub has_saved_session: bool,
     pub appearance: Appearance,
     pub config: AppConfig,
-    pub ui: UiStrings,
+    pub ui: Arc<UiStrings>,
     pub ui_translating: Option<String>,
-    pub source: String,
+    pub source: Arc<String>,
     pub source_rev: u64,
-    pub result_text: Option<String>,
-    pub detected_source_lang: Option<String>,
+    pub result: Option<Arc<deepl::TranslationResult>>,
     pub pending: Option<PendingKind>,
     pub error: Option<String>,
     pub notice: Option<String>,
@@ -44,7 +42,6 @@ pub struct AppSnapshot {
     pub can_transfer: bool,
     pub transfer_waiting: bool,
     pub focus_source: bool,
-    pub bring_to_front: bool,
 }
 
 struct WakeState {
@@ -115,13 +112,13 @@ struct AppState {
     session_file: Option<account::SessionFile>,
     appearance: Appearance,
     config: AppConfig,
-    ui: UiStrings,
+    ui: Arc<UiStrings>,
     ui_translating: Option<String>,
     ui_lang_request_id: u64,
     remember: bool,
-    source: String,
+    source: Arc<String>,
     source_rev: u64,
-    result: Option<deepl::TranslationResult>,
+    result: Option<Arc<deepl::TranslationResult>>,
     pending_id: u64,
     pending_kind: Option<PendingKind>,
     translate_at: Option<Instant>,
@@ -163,6 +160,7 @@ impl AppController {
             config.ui_lang = "EN".to_owned();
             UiStrings::english()
         };
+        let ui = Arc::new(ui);
         let session_file = account::SessionFile::location();
         let remember = session_file.is_some();
 
@@ -177,7 +175,7 @@ impl AppController {
                 ui_translating: None,
                 ui_lang_request_id: 0,
                 remember,
-                source: String::new(),
+                source: Arc::default(),
                 source_rev: 0,
                 result: None,
                 pending_id: 0,
@@ -209,9 +207,9 @@ impl AppController {
 
         let tray = TrayController::spawn(
             controller.runtime.handle(),
-            ui.tray_open,
-            ui.tray_capture,
-            ui.tray_quit,
+            ui.tray_open.clone(),
+            ui.tray_capture.clone(),
+            ui.tray_quit.clone(),
             {
                 let ctrl = Arc::clone(&controller);
                 Arc::new(move |action| ctrl.handle_tray_action(action))
@@ -249,6 +247,10 @@ impl AppController {
         self.wake.should_quit()
     }
 
+    pub fn is_closing_for_transfer(&self) -> bool {
+        self.state.lock().unwrap().pending_paste
+    }
+
     pub fn wait_for_wakeup(&self) -> bool {
         self.wake.wait()
     }
@@ -258,12 +260,11 @@ impl AppController {
         ctx: &egui::Context,
         display: Option<raw_window_handle::DisplayHandle<'_>>,
     ) {
-        self.wake.clear_show();
         self.clipboard.attach_display(display);
-        crate::fonts::install(ctx);
         let mut st = self.state.lock().unwrap();
         st.appearance.apply(ctx);
         st.egui_ctx = Some(ctx.clone());
+        self.wake.clear_show();
     }
 
     pub fn on_window_closed(&self) {
@@ -303,11 +304,11 @@ impl AppController {
             let mut st = self.state.lock().unwrap();
             st.bring_to_front = true;
             st.focus_source = true;
+            self.wake.signal_show();
             if let Some(ctx) = &st.egui_ctx {
                 ctx.request_repaint();
             }
         }
-        self.wake.signal_show();
     }
 
     pub fn quit(&self) {
@@ -336,11 +337,7 @@ impl AppController {
         self.dispatch_capture(pre_read_text, true);
     }
 
-    fn dispatch_capture(
-        self: &Arc<Self>,
-        pre_read_text: Option<String>,
-        from_double_copy: bool,
-    ) {
+    fn dispatch_capture(self: &Arc<Self>, pre_read_text: Option<String>, from_double_copy: bool) {
         let (mode, translator, target_idx) = {
             let st = self.state.lock().unwrap();
             (
@@ -356,28 +353,26 @@ impl AppController {
             other => other,
         };
 
-        let captured = pre_read_text
-            .filter(|t| !t.trim().is_empty())
-            .or_else(|| {
-                self.clipboard
-                    .read_background()
-                    .ok()
-                    .filter(|t| !t.trim().is_empty())
-            });
+        let captured = pre_read_text.filter(|t| !t.trim().is_empty()).or_else(|| {
+            self.clipboard
+                .read_background()
+                .ok()
+                .filter(|t| !t.trim().is_empty())
+        });
 
-        if effective_mode == TransferMode::DirectReplace
-            && let Some(translator) = translator
-            && let Some(text) = captured.clone()
-        {
-            self.run_direct_background_replace(translator, text, target_idx);
-            return;
-        }
+        let captured = match (effective_mode, translator, captured) {
+            (TransferMode::DirectReplace, Some(translator), Some(text)) => {
+                self.run_direct_background_replace(translator, Arc::new(text), target_idx);
+                return;
+            }
+            (_, _, captured) => captured,
+        };
 
         let ctx = {
             let mut st = self.state.lock().unwrap();
             st.can_transfer = from_double_copy;
             if let Some(text) = captured {
-                st.source = text;
+                st.source = Arc::new(text);
                 st.source_rev += 1;
                 st.pending_clipboard_pull = None;
                 st.focus_source = true;
@@ -388,19 +383,19 @@ impl AppController {
                 st.focus_source = true;
                 st.bring_to_front = true;
             }
+            self.wake.signal_show();
             st.egui_ctx.clone()
         };
 
         if let Some(ctx) = ctx {
             ctx.request_repaint();
         }
-        self.wake.signal_show();
     }
 
     fn run_direct_background_replace(
         self: &Arc<Self>,
         translator: Arc<deepl::Translator>,
-        source: String,
+        source: Arc<String>,
         target_idx: usize,
     ) {
         let target_code = deepl::TARGET_LANGUAGES[target_idx].code;
@@ -433,8 +428,7 @@ impl AppController {
                     if let Some(hotkey) = hotkey {
                         hotkey.wait_ctrl_released(Duration::from_millis(450)).await;
                     }
-                    let translated = res.text.clone();
-                    let write_res = ctrl.clipboard.write_persistent(&translated);
+                    let write_res = ctrl.clipboard.write_persistent(&res.text);
                     let paste_res = if write_res.is_ok() {
                         tokio::time::sleep(Duration::from_millis(35)).await;
                         ctrl.paste.paste_into_active_window().await
@@ -445,7 +439,7 @@ impl AppController {
                     let mut st = ctrl.state.lock().unwrap();
                     if st.pending_id == id {
                         st.pending_kind = None;
-                        st.result = Some(res);
+                        st.result = Some(Arc::new(res));
                         if let Err(err) = paste_res {
                             st.notice = Some((format!("{err:#}"), Instant::now()));
                         }
@@ -469,12 +463,12 @@ impl AppController {
                             st.error = Some(format!("{err:#}"));
                         }
                         st.bring_to_front = true;
+                        ctrl.wake.signal_show();
                         st.egui_ctx.clone()
                     };
                     if let Some(ctx) = ctx {
                         ctx.request_repaint();
                     }
-                    ctrl.wake.signal_show();
                 }
             }
         });
@@ -495,7 +489,9 @@ impl AppController {
         {
             st.notice = None;
         }
-        let has_saved = st.session_file.as_ref().is_some_and(|f| f.exists());
+        let has_saved = st.translator.is_none()
+            && st.pending_kind != Some(PendingKind::Connecting)
+            && st.session_file.as_ref().is_some_and(|f| f.exists());
         AppSnapshot {
             connected: st.translator.is_some(),
             remember: st.remember,
@@ -507,11 +503,7 @@ impl AppController {
             ui_translating: st.ui_translating.clone(),
             source: st.source.clone(),
             source_rev: st.source_rev,
-            result_text: st.result.as_ref().map(|r| r.text.clone()),
-            detected_source_lang: st
-                .result
-                .as_ref()
-                .and_then(|r| r.detected_source_lang.clone()),
+            result: st.result.clone(),
             pending: st.pending_kind,
             error: st.error.clone(),
             notice: st.notice.as_ref().map(|(m, _)| m.clone()),
@@ -519,18 +511,20 @@ impl AppController {
             can_transfer: st.can_transfer,
             transfer_waiting: st.transfer_when_ready,
             focus_source: st.focus_source,
-            bring_to_front: st.bring_to_front,
         }
     }
 
-    pub fn clear_window_flags(&self, clear_focus: bool, clear_front: bool) {
+    pub fn clear_source_focus(&self) {
+        self.state.lock().unwrap().focus_source = false;
+    }
+
+    pub fn take_window_activation(&self) -> bool {
         let mut st = self.state.lock().unwrap();
-        if clear_focus {
-            st.focus_source = false;
+        let activate = std::mem::take(&mut st.bring_to_front);
+        if activate {
+            self.wake.clear_show();
         }
-        if clear_front {
-            st.bring_to_front = false;
-        }
+        activate
     }
 
     pub fn saved_session(&self) -> Option<account::SessionFile> {
@@ -579,6 +573,12 @@ impl AppController {
         }
     }
 
+    pub fn set_close_action(&self, action: CloseAction) -> std::io::Result<()> {
+        action.save()?;
+        self.state.lock().unwrap().config.close_action = action;
+        Ok(())
+    }
+
     pub fn set_transfer_mode(&self, mode: TransferMode) {
         let mut st = self.state.lock().unwrap();
         st.config.transfer_mode = mode;
@@ -589,7 +589,7 @@ impl AppController {
 
     pub fn set_ui_language(self: &Arc<Self>, code: String, display_name: String) {
         if code.eq_ignore_ascii_case("EN") {
-            let english = UiStrings::english();
+            let english = Arc::new(UiStrings::english());
             let ctx = {
                 let mut st = self.state.lock().unwrap();
                 st.ui_lang_request_id += 1;
@@ -634,7 +634,7 @@ impl AppController {
             )
             .await;
 
-            let mut tray_labels: Option<UiStrings> = None;
+            let mut tray_labels = None;
             let ctx = {
                 let mut st = ctrl.state.lock().unwrap();
                 if st.ui_lang_request_id != req_id {
@@ -646,7 +646,8 @@ impl AppController {
                         st.config.ui_lang = code.clone();
                         let _ = st.config.save_ui_lang();
                         let _ = i18n::save_cached_ui(&code, &translated);
-                        st.ui = translated.clone();
+                        let translated = Arc::new(translated);
+                        st.ui = Arc::clone(&translated);
                         tray_labels = Some(translated);
                     }
                     Err(err) if account::needs_login(&err) => {
@@ -691,7 +692,7 @@ impl AppController {
 
     pub fn set_source_from_ui(&self, source: String, delay: Duration) -> u64 {
         let mut st = self.state.lock().unwrap();
-        st.source = source;
+        st.source = Arc::new(source);
         st.source_rev += 1;
         if st.source.trim().is_empty() {
             st.can_transfer = false;
@@ -707,12 +708,9 @@ impl AppController {
     }
 
     pub fn copy_result(&self) {
-        let text = {
-            let st = self.state.lock().unwrap();
-            st.result.as_ref().map(|r| r.text.clone())
-        };
-        if let Some(text) = text {
-            match self.clipboard.write_persistent(&text) {
+        let result = self.state.lock().unwrap().result.clone();
+        if let Some(result) = result {
+            match self.clipboard.write_persistent(&result.text) {
                 Ok(()) => {
                     self.state.lock().unwrap().copied = true;
                 }
@@ -748,7 +746,7 @@ impl AppController {
                     let mut st = self.state.lock().unwrap();
                     st.pending_clipboard_pull = None;
                     if !self.clipboard.is_recent_self_write(&text) {
-                        st.source = text;
+                        st.source = Arc::new(text);
                         st.source_rev += 1;
                         self.schedule_translation_locked(&mut st, Duration::ZERO);
                     }
@@ -767,7 +765,7 @@ impl AppController {
         match self.clipboard.read_foreground() {
             Ok(text) if !text.trim().is_empty() => {
                 let mut st = self.state.lock().unwrap();
-                st.source = text;
+                st.source = Arc::new(text);
                 st.source_rev += 1;
                 st.can_transfer = false;
                 st.focus_source = true;
@@ -786,7 +784,7 @@ impl AppController {
     }
 
     pub fn request_transfer(self: &Arc<Self>, ctx: &egui::Context) {
-        let (ready_text, should_flush) = {
+        let (ready_result, should_flush) = {
             let mut st = self.state.lock().unwrap();
             if st.translator.is_none() || st.source.trim().is_empty() {
                 return;
@@ -795,7 +793,7 @@ impl AppController {
                 && st.translate_at.is_none()
                 && let Some(res) = &st.result
             {
-                (Some(res.text.clone()), false)
+                (Some(Arc::clone(res)), false)
             } else {
                 st.transfer_when_ready = true;
                 let flush = st.pending_kind.is_none();
@@ -806,8 +804,8 @@ impl AppController {
             }
         };
 
-        if let Some(text) = ready_text {
-            self.finish_transfer_and_close(ctx, &text);
+        if let Some(result) = ready_result {
+            self.finish_transfer_and_close(ctx, &result.text);
         } else if should_flush {
             self.tick(ctx);
         }
@@ -845,7 +843,7 @@ impl AppController {
         st.can_transfer = false;
         st.transfer_when_ready = false;
         st.result = None;
-        st.source.clear();
+        st.source = Arc::default();
         st.source_rev += 1;
         st.copied = false;
         st.error = None;
@@ -925,7 +923,7 @@ impl AppController {
     }
 
     fn apply_reply(&self, id: u64, reply: anyhow::Result<TaskReply>) {
-        let mut close_and_paste: Option<(egui::Context, String)> = None;
+        let mut close_and_paste = None;
         let ctx_to_repaint = {
             let mut st = self.state.lock().unwrap();
             if st.pending_id != id {
@@ -934,17 +932,13 @@ impl AppController {
             st.pending_kind = None;
             match reply {
                 Ok(TaskReply::Translation(result)) => {
-                    let transfer_text = if st.transfer_when_ready {
-                        Some(result.text.clone())
-                    } else {
-                        None
-                    };
-                    st.result = Some(result);
-                    if let Some(text) = transfer_text
+                    let result = Arc::new(result);
+                    if st.transfer_when_ready
                         && let Some(ctx) = st.egui_ctx.clone()
                     {
-                        close_and_paste = Some((ctx, text));
+                        close_and_paste = Some((ctx, Arc::clone(&result)));
                     }
+                    st.result = Some(result);
                 }
                 Ok(TaskReply::Connected(client)) => {
                     st.translator = Some(Arc::new(deepl::Translator::new(client)));
@@ -964,8 +958,8 @@ impl AppController {
             st.egui_ctx.clone()
         };
 
-        if let Some((ctx, text)) = close_and_paste {
-            self.finish_transfer_and_close(&ctx, &text);
+        if let Some((ctx, result)) = close_and_paste {
+            self.finish_transfer_and_close(&ctx, &result.text);
         }
         if let Some(ctx) = ctx_to_repaint {
             ctx.request_repaint();

@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, anyhow};
 use std::{
-    sync::{Arc, Mutex},
+    hash::{BuildHasher, RandomState},
+    sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
 
@@ -10,8 +11,14 @@ use raw_window_handle::RawDisplayHandle;
 const SELF_WRITE_TTL: Duration = Duration::from_secs(3);
 
 struct SelfWriteGuard {
-    text: String,
+    fingerprint: u64,
     at: Instant,
+}
+
+// Clipboard matching keeps a fingerprint so large selections are not held in memory.
+pub fn text_fingerprint(text: &str) -> u64 {
+    static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    HASHER.hash_one(text)
 }
 
 #[derive(Default)]
@@ -37,7 +44,7 @@ impl ClipboardBridge {
     pub fn mark_self_write(&self, text: &str) {
         if let Ok(mut guard) = self.self_write.lock() {
             *guard = Some(SelfWriteGuard {
-                text: text.to_owned(),
+                fingerprint: text_fingerprint(text),
                 at: Instant::now(),
             });
         }
@@ -49,7 +56,7 @@ impl ClipboardBridge {
         };
         if let Some(entry) = guard.as_ref() {
             if entry.at.elapsed() <= SELF_WRITE_TTL {
-                return entry.text == text;
+                return entry.fingerprint == text_fingerprint(text);
             }
             *guard = None;
         }
@@ -64,8 +71,7 @@ impl ClipboardBridge {
                 && let Ok(mut platform) = self.platform.lock()
                 && platform.smithay.is_none()
             {
-                let clipboard =
-                    unsafe { smithay_clipboard::Clipboard::new(wl.display.as_ptr()) };
+                let clipboard = unsafe { smithay_clipboard::Clipboard::new(wl.display.as_ptr()) };
                 platform.smithay = Some(clipboard);
             }
         }
@@ -87,7 +93,8 @@ impl ClipboardBridge {
         #[cfg(target_os = "linux")]
         {
             if is_wayland_session() {
-                if let Ok(text) = read_wl_data_control(wl_clipboard_rs::paste::ClipboardType::Regular)
+                if let Ok(text) =
+                    read_wl_data_control(wl_clipboard_rs::paste::ClipboardType::Regular)
                 {
                     return Ok(text);
                 }
@@ -170,10 +177,8 @@ impl ClipboardBridge {
             .lock()
             .map_err(|_| anyhow!("Clipboard lock poisoned"))?;
         if platform.arboard.is_none() {
-            platform.arboard = Some(
-                arboard::Clipboard::new()
-                    .context("Could not connect to system clipboard")?,
-            );
+            platform.arboard =
+                Some(arboard::Clipboard::new().context("Could not connect to system clipboard")?);
         }
         platform
             .arboard
@@ -189,10 +194,8 @@ impl ClipboardBridge {
             .lock()
             .map_err(|_| anyhow!("Clipboard lock poisoned"))?;
         if platform.arboard.is_none() {
-            platform.arboard = Some(
-                arboard::Clipboard::new()
-                    .context("Could not connect to system clipboard")?,
-            );
+            platform.arboard =
+                Some(arboard::Clipboard::new().context("Could not connect to system clipboard")?);
         }
         platform
             .arboard
