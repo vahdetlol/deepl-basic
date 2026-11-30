@@ -14,6 +14,7 @@ mod paste;
 mod tray;
 
 use appearance::Appearance;
+use config::TransferMode;
 use controller::{AppController, AppSnapshot, PendingKind};
 use eframe::egui::{self, Align, Button, Frame, Layout, RichText, ScrollArea, TextEdit};
 use std::{f32::consts::FRAC_PI_4, sync::Arc, time::Duration};
@@ -79,18 +80,18 @@ impl DeepLApp {
             .min_size(egui::vec2(28.0, 28.0))
             .frame_when_inactive(false);
         let (response, _) = egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
-            ui.strong(&snap.ui.appearance);
-            for theme in Appearance::ALL {
-                if ui
-                    .selectable_label(snap.appearance == theme, snap.ui.theme_name(theme))
-                    .clicked()
-                {
-                    self.controller.set_appearance(ui.ctx(), theme);
-                    ui.close();
+            ui.menu_button(&snap.ui.appearance, |ui| {
+                for theme in Appearance::ALL {
+                    if ui
+                        .selectable_label(snap.appearance == theme, snap.ui.theme_name(theme))
+                        .clicked()
+                    {
+                        self.controller.set_appearance(ui.ctx(), theme);
+                        ui.close();
+                    }
                 }
-            }
+            });
 
-            ui.separator();
             ui.menu_button(&snap.ui.language, |ui| {
                 ScrollArea::vertical()
                     .id_salt("ui_language_scroll")
@@ -124,6 +125,21 @@ impl DeepLApp {
                             }
                         }
                     });
+            });
+
+            ui.menu_button(&snap.ui.ctrl_cc_menu, |ui| {
+                for mode in TransferMode::ALL {
+                    if ui
+                        .selectable_label(
+                            snap.config.transfer_mode == mode,
+                            snap.ui.transfer_mode_name(mode),
+                        )
+                        .clicked()
+                    {
+                        self.controller.set_transfer_mode(mode);
+                        ui.close();
+                    }
+                }
             });
 
             ui.separator();
@@ -167,16 +183,25 @@ impl DeepLApp {
             })
             .inner;
 
-        let shift_enter = egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter);
+        let return_key = if snap.can_transfer {
+            egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter)
+        } else {
+            egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Enter)
+        };
+        let hint = if snap.can_transfer {
+            &snap.ui.source_hint_transfer
+        } else {
+            &snap.ui.source_hint
+        };
         let response = editor(ui, "source", height, |ui| {
             ui.add(
                 TextEdit::multiline(&mut self.source_draft)
-                    .hint_text(&snap.ui.source_hint)
+                    .hint_text(hint)
                     .font(egui::FontId::proportional(19.0))
                     .frame(Frame::NONE)
                     .desired_width(f32::INFINITY)
                     .min_size(egui::vec2(0.0, height))
-                    .return_key(Some(shift_enter)),
+                    .return_key(Some(return_key)),
             )
             .labelled_by(title)
         });
@@ -237,28 +262,24 @@ impl DeepLApp {
 
     fn action_bar(&mut self, ui: &mut egui::Ui, snap: &AppSnapshot) {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let has_source = !self.source_draft.trim().is_empty();
-            let transfer_label = if snap.transfer_waiting {
-                &snap.ui.transferring
-            } else {
-                &snap.ui.transfer
-            };
-            let transfer_button =
-                Button::new(RichText::new(transfer_label).color(ui.visuals().panel_fill))
-                    .fill(ui.visuals().hyperlink_color);
-            if ui
-                .add_enabled(!snap.transfer_waiting, transfer_button)
-                .on_hover_text(if has_source {
-                    &snap.ui.transfer_tooltip
+            if snap.can_transfer {
+                let transfer_label = if snap.transfer_waiting {
+                    &snap.ui.transferring
                 } else {
-                    &snap.ui.paste_tooltip
-                })
-                .clicked()
-            {
-                if has_source {
+                    &snap.ui.transfer
+                };
+                let transfer_button =
+                    Button::new(RichText::new(transfer_label).color(ui.visuals().panel_fill))
+                        .fill(ui.visuals().hyperlink_color);
+                if ui
+                    .add_enabled(
+                        !snap.transfer_waiting && !self.source_draft.trim().is_empty(),
+                        transfer_button,
+                    )
+                    .on_hover_text(&snap.ui.transfer_tooltip)
+                    .clicked()
+                {
                     self.controller.request_transfer(ui.ctx());
-                } else {
-                    self.controller.pull_clipboard_into_source();
                 }
             }
 
@@ -287,7 +308,8 @@ impl DeepLApp {
 
     fn workspace(&mut self, ui: &mut egui::Ui, snap: &AppSnapshot) {
         let popup_open = egui::Popup::is_any_open(ui.ctx());
-        let enter_transfer = !popup_open
+        let enter_transfer = snap.can_transfer
+            && !popup_open
             && !self.source_draft.trim().is_empty()
             && ui.ctx().input_mut(|i| {
                 i.consume_shortcut(&egui::KeyboardShortcut::new(

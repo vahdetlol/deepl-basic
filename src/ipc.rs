@@ -1,6 +1,5 @@
 use std::{path::PathBuf, sync::Arc};
 
-/// Commands sent from secondary CLI invocations to the running background instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstanceCommand {
     Show,
@@ -31,8 +30,6 @@ impl InstanceCommand {
     }
 }
 
-/// Attempts to forward a command to an already-running instance.
-/// Returns `true` if another instance received the command (so this process should exit).
 pub fn notify_existing_instance(cmd: InstanceCommand) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -52,7 +49,6 @@ pub fn notify_existing_instance(cmd: InstanceCommand) -> bool {
     false
 }
 
-/// Starts the single-instance Unix socket server on the Tokio runtime.
 pub fn spawn_server(
     runtime: &tokio::runtime::Handle,
     on_command: Arc<dyn Fn(InstanceCommand) + Send + Sync>,

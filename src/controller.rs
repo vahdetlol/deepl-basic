@@ -2,7 +2,7 @@ use crate::{
     account,
     appearance::Appearance,
     clipboard::ClipboardBridge,
-    config::AppConfig,
+    config::{AppConfig, TransferMode},
     deepl,
     hotkey::HotkeyHandle,
     i18n::{self, UiStrings},
@@ -41,6 +41,7 @@ pub struct AppSnapshot {
     pub error: Option<String>,
     pub notice: Option<String>,
     pub copied: bool,
+    pub can_transfer: bool,
     pub transfer_waiting: bool,
     pub focus_source: bool,
     pub bring_to_front: bool,
@@ -124,6 +125,7 @@ struct AppState {
     pending_id: u64,
     pending_kind: Option<PendingKind>,
     translate_at: Option<Instant>,
+    can_transfer: bool,
     transfer_when_ready: bool,
     pending_clipboard_pull: Option<Instant>,
     focus_source: bool,
@@ -136,13 +138,13 @@ struct AppState {
     egui_ctx: Option<egui::Context>,
 }
 
-/// Long-lived application core shared across tray, background listeners, and UI window cycles.
 pub struct AppController {
     runtime: Runtime,
     state: Mutex<AppState>,
     clipboard: Arc<ClipboardBridge>,
     paste: Arc<PasteInjector>,
     wake: WakeSignal,
+    hotkey: Mutex<Option<Arc<HotkeyHandle>>>,
     tray: Mutex<Option<TrayController>>,
 }
 
@@ -181,6 +183,7 @@ impl AppController {
                 pending_id: 0,
                 pending_kind: None,
                 translate_at: None,
+                can_transfer: false,
                 transfer_when_ready: false,
                 pending_clipboard_pull: None,
                 focus_source: true,
@@ -195,6 +198,7 @@ impl AppController {
             clipboard: ClipboardBridge::new(),
             paste: PasteInjector::new(),
             wake: WakeSignal::new(),
+            hotkey: Mutex::new(None),
             tray: Mutex::new(None),
         });
 
@@ -215,7 +219,7 @@ impl AppController {
         );
         *controller.tray.lock().unwrap() = Some(tray);
 
-        let _hotkey = HotkeyHandle::spawn(
+        let hotkey = HotkeyHandle::spawn(
             controller.runtime.handle(),
             Arc::clone(&controller.clipboard),
             {
@@ -223,7 +227,7 @@ impl AppController {
                 Arc::new(move |text| ctrl.handle_double_copy(text))
             },
         );
-        std::mem::forget(_hotkey);
+        *controller.hotkey.lock().unwrap() = Some(hotkey);
 
         crate::ipc::spawn_server(controller.runtime.handle(), {
             let ctrl = Arc::clone(&controller);
@@ -267,6 +271,7 @@ impl AppController {
         st.egui_ctx = None;
         st.bring_to_front = false;
         st.window_focused = false;
+        st.can_transfer = false;
     }
 
     pub fn set_window_focused(&self, focused: bool) {
@@ -275,7 +280,6 @@ impl AppController {
         }
     }
 
-    /// Runs `Ctrl+V` injection right after the window closes and focus returns to the previous app.
     pub fn run_pending_paste_if_any(&self) {
         let do_paste = {
             let mut st = self.state.lock().unwrap();
@@ -317,7 +321,7 @@ impl AppController {
 
     pub fn trigger_explicit_capture(self: &Arc<Self>) {
         let text = self.clipboard.read_background().ok();
-        self.dispatch_capture(text);
+        self.dispatch_capture(text, false);
     }
 
     fn handle_double_copy(self: &Arc<Self>, pre_read_text: Option<String>) {
@@ -329,10 +333,29 @@ impl AppController {
         {
             return;
         }
-        self.dispatch_capture(pre_read_text);
+        self.dispatch_capture(pre_read_text, true);
     }
 
-    fn dispatch_capture(self: &Arc<Self>, pre_read_text: Option<String>) {
+    fn dispatch_capture(
+        self: &Arc<Self>,
+        pre_read_text: Option<String>,
+        from_double_copy: bool,
+    ) {
+        let (mode, translator, target_idx) = {
+            let st = self.state.lock().unwrap();
+            (
+                st.config.transfer_mode,
+                st.translator.clone(),
+                st.config.target,
+            )
+        };
+
+        let effective_mode = match mode {
+            TransferMode::Disabled if !from_double_copy => TransferMode::Popup,
+            TransferMode::Disabled => return,
+            other => other,
+        };
+
         let captured = pre_read_text
             .filter(|t| !t.trim().is_empty())
             .or_else(|| {
@@ -342,8 +365,17 @@ impl AppController {
                     .filter(|t| !t.trim().is_empty())
             });
 
+        if effective_mode == TransferMode::DirectReplace
+            && let Some(translator) = translator
+            && let Some(text) = captured.clone()
+        {
+            self.run_direct_background_replace(translator, text, target_idx);
+            return;
+        }
+
         let ctx = {
             let mut st = self.state.lock().unwrap();
+            st.can_transfer = from_double_copy;
             if let Some(text) = captured {
                 st.source = text;
                 st.source_rev += 1;
@@ -363,6 +395,89 @@ impl AppController {
             ctx.request_repaint();
         }
         self.wake.signal_show();
+    }
+
+    fn run_direct_background_replace(
+        self: &Arc<Self>,
+        translator: Arc<deepl::Translator>,
+        source: String,
+        target_idx: usize,
+    ) {
+        let target_code = deepl::TARGET_LANGUAGES[target_idx].code;
+        {
+            let mut st = self.state.lock().unwrap();
+            st.source = source.clone();
+            st.source_rev += 1;
+            st.can_transfer = false;
+            st.result = None;
+            st.error = None;
+            st.copied = false;
+            st.translate_at = None;
+            st.transfer_when_ready = false;
+            st.pending_id += 1;
+            st.pending_kind = Some(PendingKind::Translating);
+        }
+
+        let ctrl = Arc::clone(self);
+        let id = self.state.lock().unwrap().pending_id;
+        self.runtime.spawn(async move {
+            let outcome = account::timed(
+                Duration::from_secs(90),
+                translator.translate(&source, target_code),
+            )
+            .await;
+
+            match outcome {
+                Ok(res) => {
+                    let hotkey = ctrl.hotkey.lock().unwrap().clone();
+                    if let Some(hotkey) = hotkey {
+                        hotkey.wait_ctrl_released(Duration::from_millis(450)).await;
+                    }
+                    let translated = res.text.clone();
+                    let write_res = ctrl.clipboard.write_persistent(&translated);
+                    let paste_res = if write_res.is_ok() {
+                        tokio::time::sleep(Duration::from_millis(35)).await;
+                        ctrl.paste.paste_into_active_window().await
+                    } else {
+                        write_res
+                    };
+
+                    let mut st = ctrl.state.lock().unwrap();
+                    if st.pending_id == id {
+                        st.pending_kind = None;
+                        st.result = Some(res);
+                        if let Err(err) = paste_res {
+                            st.notice = Some((format!("{err:#}"), Instant::now()));
+                        }
+                        if let Some(ctx) = &st.egui_ctx {
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+                Err(err) => {
+                    let needs_login = account::needs_login(&err);
+                    let ctx = {
+                        let mut st = ctrl.state.lock().unwrap();
+                        if st.pending_id != id {
+                            return;
+                        }
+                        st.pending_kind = None;
+                        if needs_login {
+                            st.translator = None;
+                            st.error = Some(st.ui.sign_in_again.clone());
+                        } else {
+                            st.error = Some(format!("{err:#}"));
+                        }
+                        st.bring_to_front = true;
+                        st.egui_ctx.clone()
+                    };
+                    if let Some(ctx) = ctx {
+                        ctx.request_repaint();
+                    }
+                    ctrl.wake.signal_show();
+                }
+            }
+        });
     }
 
     fn handle_tray_action(self: &Arc<Self>, action: TrayAction) {
@@ -401,6 +516,7 @@ impl AppController {
             error: st.error.clone(),
             notice: st.notice.as_ref().map(|(m, _)| m.clone()),
             copied: st.copied,
+            can_transfer: st.can_transfer,
             transfer_waiting: st.transfer_when_ready,
             focus_source: st.focus_source,
             bring_to_front: st.bring_to_front,
@@ -460,6 +576,14 @@ impl AppController {
         st.appearance = theme;
         if let Err(err) = theme.save() {
             st.error = Some(format!("Could not save your appearance preference. {err}"));
+        }
+    }
+
+    pub fn set_transfer_mode(&self, mode: TransferMode) {
+        let mut st = self.state.lock().unwrap();
+        st.config.transfer_mode = mode;
+        if let Err(err) = st.config.save_transfer_mode() {
+            st.error = Some(format!("Could not save shortcut mode. {err}"));
         }
     }
 
@@ -569,6 +693,9 @@ impl AppController {
         let mut st = self.state.lock().unwrap();
         st.source = source;
         st.source_rev += 1;
+        if st.source.trim().is_empty() {
+            st.can_transfer = false;
+        }
         st.pending_clipboard_pull = None;
         self.schedule_translation_locked(&mut st, delay);
         st.source_rev
@@ -642,6 +769,7 @@ impl AppController {
                 let mut st = self.state.lock().unwrap();
                 st.source = text;
                 st.source_rev += 1;
+                st.can_transfer = false;
                 st.focus_source = true;
                 self.schedule_translation_locked(&mut st, Duration::ZERO);
             }
@@ -657,7 +785,6 @@ impl AppController {
         }
     }
 
-    /// Triggers `Transfer` (or `Enter`): copies translation, hides window to background, and pastes `Ctrl+V`.
     pub fn request_transfer(self: &Arc<Self>, ctx: &egui::Context) {
         let (ready_text, should_flush) = {
             let mut st = self.state.lock().unwrap();
@@ -696,6 +823,7 @@ impl AppController {
         {
             let mut st = self.state.lock().unwrap();
             st.transfer_when_ready = false;
+            st.can_transfer = false;
             st.copied = true;
             st.pending_paste = true;
         }
@@ -714,6 +842,7 @@ impl AppController {
         st.pending_id += 1;
         st.pending_kind = None;
         st.translate_at = None;
+        st.can_transfer = false;
         st.transfer_when_ready = false;
         st.result = None;
         st.source.clear();

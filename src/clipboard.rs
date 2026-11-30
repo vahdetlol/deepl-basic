@@ -21,7 +21,6 @@ struct PlatformClipboard {
     arboard: Option<arboard::Clipboard>,
 }
 
-/// Thread-safe clipboard bridge with self-write suppression and persistent Wayland/X11 ownership.
 pub struct ClipboardBridge {
     self_write: Mutex<Option<SelfWriteGuard>>,
     platform: Mutex<PlatformClipboard>,
@@ -35,7 +34,6 @@ impl ClipboardBridge {
         })
     }
 
-    /// Records text written by this application so background clipboard watchers ignore it.
     pub fn mark_self_write(&self, text: &str) {
         if let Ok(mut guard) = self.self_write.lock() {
             *guard = Some(SelfWriteGuard {
@@ -45,7 +43,6 @@ impl ClipboardBridge {
         }
     }
 
-    /// Returns `true` if `text` matches a recent write performed by this application.
     pub fn is_recent_self_write(&self, text: &str) -> bool {
         let Ok(mut guard) = self.self_write.lock() else {
             return false;
@@ -59,7 +56,6 @@ impl ClipboardBridge {
         false
     }
 
-    /// Attaches the persistent `winit` display handle so Wayland clipboard writes outlive window closes.
     pub fn attach_display(&self, display: Option<raw_window_handle::DisplayHandle<'_>>) {
         #[cfg(target_os = "linux")]
         {
@@ -68,8 +64,6 @@ impl ClipboardBridge {
                 && let Ok(mut platform) = self.platform.lock()
                 && platform.smithay.is_none()
             {
-                // Safety: `AppController` drops `ClipboardBridge` before `main` exits and the
-                // thread-local winit EventLoop (which owns `wl_display`) is torn down.
                 let clipboard =
                     unsafe { smithay_clipboard::Clipboard::new(wl.display.as_ptr()) };
                 platform.smithay = Some(clipboard);
@@ -79,7 +73,6 @@ impl ClipboardBridge {
         let _ = display;
     }
 
-    /// Drops platform clipboard handles explicitly before process exit.
     pub fn shutdown(&self) {
         if let Ok(mut platform) = self.platform.lock() {
             #[cfg(target_os = "linux")]
@@ -90,7 +83,6 @@ impl ClipboardBridge {
         }
     }
 
-    /// Reads the regular clipboard from the background (without requiring window focus).
     pub fn read_background(&self) -> Result<String> {
         #[cfg(target_os = "linux")]
         {
@@ -116,7 +108,6 @@ impl ClipboardBridge {
         }
     }
 
-    /// Reads clipboard (or primary selection fallback) while the window is focused.
     pub fn read_foreground(&self) -> Result<String> {
         if let Ok(text) = self.read_background()
             && !text.trim().is_empty()
@@ -152,7 +143,6 @@ impl ClipboardBridge {
         self.read_arboard()
     }
 
-    /// Writes `text` to the clipboard using a handle that survives window close.
     pub fn write_persistent(&self, text: &str) -> Result<()> {
         self.mark_self_write(text);
 

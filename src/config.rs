@@ -4,11 +4,39 @@ use std::{
     io::{self, Write},
 };
 
-/// Persistent user preferences for target language, UI language, and portal restore token.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TransferMode {
+    #[default]
+    Popup,
+    DirectReplace,
+    Disabled,
+}
+
+impl TransferMode {
+    pub const ALL: [Self; 3] = [Self::Popup, Self::DirectReplace, Self::Disabled];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Popup => "popup",
+            Self::DirectReplace => "direct",
+            Self::Disabled => "disabled",
+        }
+    }
+
+    fn from_id(value: &str) -> Self {
+        match value.trim() {
+            "direct" => Self::DirectReplace,
+            "disabled" => Self::Disabled,
+            _ => Self::Popup,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AppConfig {
     pub target: usize,
     pub ui_lang: String,
+    pub transfer_mode: TransferMode,
     pub remote_desktop_token: Option<String>,
 }
 
@@ -17,6 +45,7 @@ impl Default for AppConfig {
         Self {
             target: 0,
             ui_lang: "EN".to_owned(),
+            transfer_mode: TransferMode::Popup,
             remote_desktop_token: None,
         }
     }
@@ -37,6 +66,9 @@ impl AppConfig {
         {
             config.ui_lang = code;
         }
+        if let Some(mode) = read_trimmed("transfer_mode") {
+            config.transfer_mode = TransferMode::from_id(&mode);
+        }
         config.remote_desktop_token = read_trimmed("remote_desktop_token").filter(|s| !s.is_empty());
         config
     }
@@ -48,6 +80,10 @@ impl AppConfig {
 
     pub fn save_ui_lang(&self) -> io::Result<()> {
         write_atomic("ui_lang", self.ui_lang.as_bytes())
+    }
+
+    pub fn save_transfer_mode(&self) -> io::Result<()> {
+        write_atomic("transfer_mode", self.transfer_mode.id().as_bytes())
     }
 
     pub fn save_remote_desktop_token(token: &str) -> io::Result<()> {

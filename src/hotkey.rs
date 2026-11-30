@@ -1,27 +1,30 @@
 use crate::clipboard::ClipboardBridge;
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 const DOUBLE_COPY_WINDOW: Duration = Duration::from_millis(650);
 const DEDUP_WINDOW: Duration = Duration::from_millis(750);
 
-/// Shared state and lifecycle handle for global `Ctrl+C+C` detection.
 pub struct HotkeyHandle {
+    ctrl_held: AtomicBool,
     last_trigger: Mutex<Option<Instant>>,
     clipboard: Arc<ClipboardBridge>,
     on_double_copy: Arc<dyn Fn(Option<String>) + Send + Sync>,
 }
 
 impl HotkeyHandle {
-    /// Spawns platform-appropriate global `Ctrl+C+C` listeners.
     pub fn spawn(
         runtime: &tokio::runtime::Handle,
         clipboard: Arc<ClipboardBridge>,
         on_double_copy: Arc<dyn Fn(Option<String>) + Send + Sync>,
     ) -> Arc<Self> {
         let handle = Arc::new(Self {
+            ctrl_held: AtomicBool::new(false),
             last_trigger: Mutex::new(None),
             clipboard,
             on_double_copy,
@@ -40,6 +43,13 @@ impl HotkeyHandle {
         let _ = runtime;
 
         handle
+    }
+
+    pub async fn wait_ctrl_released(&self, max_wait: Duration) {
+        let deadline = Instant::now() + max_wait;
+        while self.ctrl_held.load(Ordering::Relaxed) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
     }
 
     fn fire_if_new(&self, pre_read_text: Option<String>) {
@@ -102,9 +112,11 @@ fn spawn_evdev_watcher(runtime: &tokio::runtime::Handle, handle: Arc<HotkeyHandl
                             match code {
                                 KeyCode::KEY_LEFTCTRL => {
                                     left_ctrl = value != 0;
+                                    h.ctrl_held.store(left_ctrl || right_ctrl, Ordering::Relaxed);
                                 }
                                 KeyCode::KEY_RIGHTCTRL => {
                                     right_ctrl = value != 0;
+                                    h.ctrl_held.store(left_ctrl || right_ctrl, Ordering::Relaxed);
                                 }
                                 KeyCode::KEY_C if value == 1 => {
                                     if left_ctrl || right_ctrl {
@@ -113,7 +125,6 @@ fn spawn_evdev_watcher(runtime: &tokio::runtime::Handle, handle: Arc<HotkeyHandl
                                             now.duration_since(prev) <= DOUBLE_COPY_WINDOW
                                         }) {
                                             last_ctrl_c = None;
-                                            // Let the focused app finish updating clipboard before reading.
                                             let h2 = Arc::clone(&h);
                                             tokio::spawn(async move {
                                                 tokio::time::sleep(Duration::from_millis(45)).await;
@@ -133,12 +144,12 @@ fn spawn_evdev_watcher(runtime: &tokio::runtime::Handle, handle: Arc<HotkeyHandl
                                     }
                                 }
                                 _ if value == 1 => {
-                                    // Another key pressed between Ctrl+C presses resets the sequence.
                                     last_ctrl_c = None;
                                 }
                                 _ => {}
                             }
                         }
+                        h.ctrl_held.store(false, Ordering::Relaxed);
                         opened_ref.lock().unwrap().remove(&path);
                     });
                 }
@@ -176,7 +187,6 @@ fn spawn_wayland_watcher(handle: Arc<HotkeyHandle>) {
     impl WatchState {
         fn on_selection(&mut self, has_offer: bool) {
             if !self.primed {
-                // Ignore the initial selection announcement upon connecting.
                 self.primed = true;
                 return;
             }
@@ -411,7 +421,6 @@ fn spawn_x11_watcher(handle: Arc<HotkeyHandle>) {
                 return;
             }
 
-            // Locate keycodes for Left/Right Ctrl and C for fallback polling during copy bursts.
             let min_kc = conn.setup().min_keycode;
             let max_kc = conn.setup().max_keycode;
             let count = max_kc - min_kc + 1;
@@ -471,7 +480,6 @@ fn spawn_x11_watcher(handle: Arc<HotkeyHandle>) {
                     }
                 }
 
-                // Briefly watch keymap for 650ms after a copy in case the app skips SetSelectionOwner on 2nd Ctrl+C.
                 if let (Some(deadline), Some(kc_c)) = (watch_until, key_c) {
                     if Instant::now() > deadline {
                         watch_until = None;
@@ -485,6 +493,7 @@ fn spawn_x11_watcher(handle: Arc<HotkeyHandle>) {
                             (keymap.keys[(kc / 8) as usize] & (1 << (kc % 8))) != 0
                         };
                         let ctrl = ctrl_l.is_some_and(&is_down) || ctrl_r.is_some_and(&is_down);
+                        handle.ctrl_held.store(ctrl, Ordering::Relaxed);
                         let c_down = is_down(kc_c);
                         if ctrl && c_down && !prev_c_down {
                             if let Ok(text) = handle.clipboard.read_background()
