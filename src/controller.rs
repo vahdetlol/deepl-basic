@@ -1,0 +1,849 @@
+use crate::{
+    account,
+    appearance::Appearance,
+    clipboard::ClipboardBridge,
+    config::AppConfig,
+    deepl,
+    hotkey::HotkeyHandle,
+    i18n::{self, UiStrings},
+    ipc::InstanceCommand,
+    paste::PasteInjector,
+    tray::{TrayAction, TrayController},
+};
+use eframe::egui;
+use std::{
+    future::Future,
+    sync::{Arc, Condvar, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::runtime::Runtime;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PendingKind {
+    Connecting,
+    Translating,
+}
+
+pub struct AppSnapshot {
+    pub connected: bool,
+    pub remember: bool,
+    pub has_session_file: bool,
+    pub has_saved_session: bool,
+    pub appearance: Appearance,
+    pub config: AppConfig,
+    pub ui: UiStrings,
+    pub ui_translating: Option<String>,
+    pub source: String,
+    pub source_rev: u64,
+    pub result_text: Option<String>,
+    pub detected_source_lang: Option<String>,
+    pub pending: Option<PendingKind>,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+    pub copied: bool,
+    pub transfer_waiting: bool,
+    pub focus_source: bool,
+    pub bring_to_front: bool,
+}
+
+struct WakeState {
+    show_window: bool,
+    quit: bool,
+}
+
+struct WakeSignal {
+    state: Mutex<WakeState>,
+    cv: Condvar,
+}
+
+impl WakeSignal {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(WakeState {
+                show_window: false,
+                quit: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn signal_show(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.show_window = true;
+            self.cv.notify_all();
+        }
+    }
+
+    fn signal_quit(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.quit = true;
+            self.cv.notify_all();
+        }
+    }
+
+    fn clear_show(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.show_window = false;
+        }
+    }
+
+    fn should_quit(&self) -> bool {
+        self.state.lock().map(|g| g.quit).unwrap_or(true)
+    }
+
+    fn wait(&self) -> bool {
+        let Ok(mut guard) = self.state.lock() else {
+            return false;
+        };
+        while !guard.quit && !guard.show_window {
+            guard = match self.cv.wait(guard) {
+                Ok(g) => g,
+                Err(_) => return false,
+            };
+        }
+        if guard.quit {
+            return false;
+        }
+        guard.show_window = false;
+        true
+    }
+}
+
+struct AppState {
+    translator: Option<Arc<deepl::Translator>>,
+    session_file: Option<account::SessionFile>,
+    appearance: Appearance,
+    config: AppConfig,
+    ui: UiStrings,
+    ui_translating: Option<String>,
+    ui_lang_request_id: u64,
+    remember: bool,
+    source: String,
+    source_rev: u64,
+    result: Option<deepl::TranslationResult>,
+    pending_id: u64,
+    pending_kind: Option<PendingKind>,
+    translate_at: Option<Instant>,
+    transfer_when_ready: bool,
+    pending_clipboard_pull: Option<Instant>,
+    focus_source: bool,
+    bring_to_front: bool,
+    window_focused: bool,
+    pending_paste: bool,
+    error: Option<String>,
+    notice: Option<(String, Instant)>,
+    copied: bool,
+    egui_ctx: Option<egui::Context>,
+}
+
+/// Long-lived application core shared across tray, background listeners, and UI window cycles.
+pub struct AppController {
+    runtime: Runtime,
+    state: Mutex<AppState>,
+    clipboard: Arc<ClipboardBridge>,
+    paste: Arc<PasteInjector>,
+    wake: WakeSignal,
+    tray: Mutex<Option<TrayController>>,
+}
+
+impl AppController {
+    pub fn new() -> anyhow::Result<Arc<Self>> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+
+        let appearance = Appearance::load();
+        let mut config = AppConfig::load();
+        let ui = if let Some(cached) = i18n::load_cached_ui(&config.ui_lang) {
+            cached
+        } else {
+            config.ui_lang = "EN".to_owned();
+            UiStrings::english()
+        };
+        let session_file = account::SessionFile::location();
+        let remember = session_file.is_some();
+
+        let controller = Arc::new(Self {
+            runtime,
+            state: Mutex::new(AppState {
+                translator: None,
+                session_file,
+                appearance,
+                config,
+                ui: ui.clone(),
+                ui_translating: None,
+                ui_lang_request_id: 0,
+                remember,
+                source: String::new(),
+                source_rev: 0,
+                result: None,
+                pending_id: 0,
+                pending_kind: None,
+                translate_at: None,
+                transfer_when_ready: false,
+                pending_clipboard_pull: None,
+                focus_source: true,
+                bring_to_front: false,
+                window_focused: false,
+                pending_paste: false,
+                error: None,
+                notice: None,
+                copied: false,
+                egui_ctx: None,
+            }),
+            clipboard: ClipboardBridge::new(),
+            paste: PasteInjector::new(),
+            wake: WakeSignal::new(),
+            tray: Mutex::new(None),
+        });
+
+        let saved = controller.saved_session();
+        if let Some(file) = saved {
+            controller.restore_session(file);
+        }
+
+        let tray = TrayController::spawn(
+            controller.runtime.handle(),
+            ui.tray_open,
+            ui.tray_capture,
+            ui.tray_quit,
+            {
+                let ctrl = Arc::clone(&controller);
+                Arc::new(move |action| ctrl.handle_tray_action(action))
+            },
+        );
+        *controller.tray.lock().unwrap() = Some(tray);
+
+        let _hotkey = HotkeyHandle::spawn(
+            controller.runtime.handle(),
+            Arc::clone(&controller.clipboard),
+            {
+                let ctrl = Arc::clone(&controller);
+                Arc::new(move |text| ctrl.handle_double_copy(text))
+            },
+        );
+        std::mem::forget(_hotkey);
+
+        crate::ipc::spawn_server(controller.runtime.handle(), {
+            let ctrl = Arc::clone(&controller);
+            Arc::new(move |cmd| match cmd {
+                InstanceCommand::Show => ctrl.show_window(),
+                InstanceCommand::Translate => ctrl.trigger_explicit_capture(),
+            })
+        });
+
+        Ok(controller)
+    }
+
+    pub fn shutdown(&self) {
+        crate::ipc::cleanup_socket();
+        self.clipboard.shutdown();
+    }
+
+    pub fn should_quit(&self) -> bool {
+        self.wake.should_quit()
+    }
+
+    pub fn wait_for_wakeup(&self) -> bool {
+        self.wake.wait()
+    }
+
+    pub fn on_window_opened(
+        &self,
+        ctx: &egui::Context,
+        display: Option<raw_window_handle::DisplayHandle<'_>>,
+    ) {
+        self.wake.clear_show();
+        self.clipboard.attach_display(display);
+        let mut st = self.state.lock().unwrap();
+        st.appearance.apply(ctx);
+        st.egui_ctx = Some(ctx.clone());
+    }
+
+    pub fn on_window_closed(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.egui_ctx = None;
+        st.bring_to_front = false;
+        st.window_focused = false;
+    }
+
+    pub fn set_window_focused(&self, focused: bool) {
+        if let Ok(mut st) = self.state.lock() {
+            st.window_focused = focused;
+        }
+    }
+
+    /// Runs `Ctrl+V` injection right after the window closes and focus returns to the previous app.
+    pub fn run_pending_paste_if_any(&self) {
+        let do_paste = {
+            let mut st = self.state.lock().unwrap();
+            std::mem::take(&mut st.pending_paste)
+        };
+        if !do_paste {
+            return;
+        }
+        let result = self.runtime.block_on(async {
+            tokio::time::sleep(Duration::from_millis(130)).await;
+            self.paste.paste_into_active_window().await
+        });
+        if let Err(err) = result {
+            let mut st = self.state.lock().unwrap();
+            st.notice = Some((format!("{err:#}"), Instant::now()));
+        }
+    }
+
+    pub fn show_window(&self) {
+        {
+            let mut st = self.state.lock().unwrap();
+            st.bring_to_front = true;
+            st.focus_source = true;
+            if let Some(ctx) = &st.egui_ctx {
+                ctx.request_repaint();
+            }
+        }
+        self.wake.signal_show();
+    }
+
+    pub fn quit(&self) {
+        self.wake.signal_quit();
+        let ctx = self.state.lock().unwrap().egui_ctx.clone();
+        if let Some(ctx) = ctx {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            ctx.request_repaint();
+        }
+    }
+
+    pub fn trigger_explicit_capture(self: &Arc<Self>) {
+        let text = self.clipboard.read_background().ok();
+        self.dispatch_capture(text);
+    }
+
+    fn handle_double_copy(self: &Arc<Self>, pre_read_text: Option<String>) {
+        if self
+            .state
+            .lock()
+            .map(|st| st.window_focused)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        self.dispatch_capture(pre_read_text);
+    }
+
+    fn dispatch_capture(self: &Arc<Self>, pre_read_text: Option<String>) {
+        let captured = pre_read_text
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| {
+                self.clipboard
+                    .read_background()
+                    .ok()
+                    .filter(|t| !t.trim().is_empty())
+            });
+
+        let ctx = {
+            let mut st = self.state.lock().unwrap();
+            if let Some(text) = captured {
+                st.source = text;
+                st.source_rev += 1;
+                st.pending_clipboard_pull = None;
+                st.focus_source = true;
+                st.bring_to_front = true;
+                self.schedule_translation_locked(&mut st, Duration::ZERO);
+            } else {
+                st.pending_clipboard_pull = Some(Instant::now() + Duration::from_millis(900));
+                st.focus_source = true;
+                st.bring_to_front = true;
+            }
+            st.egui_ctx.clone()
+        };
+
+        if let Some(ctx) = ctx {
+            ctx.request_repaint();
+        }
+        self.wake.signal_show();
+    }
+
+    fn handle_tray_action(self: &Arc<Self>, action: TrayAction) {
+        match action {
+            TrayAction::ShowWindow => self.show_window(),
+            TrayAction::TriggerCapture => self.trigger_explicit_capture(),
+            TrayAction::Quit => self.quit(),
+        }
+    }
+
+    pub fn snapshot(&self) -> AppSnapshot {
+        let mut st = self.state.lock().unwrap();
+        if let Some((_, at)) = &st.notice
+            && at.elapsed() > Duration::from_secs(6)
+        {
+            st.notice = None;
+        }
+        let has_saved = st.session_file.as_ref().is_some_and(|f| f.exists());
+        AppSnapshot {
+            connected: st.translator.is_some(),
+            remember: st.remember,
+            has_session_file: st.session_file.is_some(),
+            has_saved_session: has_saved,
+            appearance: st.appearance,
+            config: st.config.clone(),
+            ui: st.ui.clone(),
+            ui_translating: st.ui_translating.clone(),
+            source: st.source.clone(),
+            source_rev: st.source_rev,
+            result_text: st.result.as_ref().map(|r| r.text.clone()),
+            detected_source_lang: st
+                .result
+                .as_ref()
+                .and_then(|r| r.detected_source_lang.clone()),
+            pending: st.pending_kind,
+            error: st.error.clone(),
+            notice: st.notice.as_ref().map(|(m, _)| m.clone()),
+            copied: st.copied,
+            transfer_waiting: st.transfer_when_ready,
+            focus_source: st.focus_source,
+            bring_to_front: st.bring_to_front,
+        }
+    }
+
+    pub fn clear_window_flags(&self, clear_focus: bool, clear_front: bool) {
+        let mut st = self.state.lock().unwrap();
+        if clear_focus {
+            st.focus_source = false;
+        }
+        if clear_front {
+            st.bring_to_front = false;
+        }
+    }
+
+    pub fn saved_session(&self) -> Option<account::SessionFile> {
+        self.state
+            .lock()
+            .unwrap()
+            .session_file
+            .as_ref()
+            .filter(|f| f.exists())
+            .cloned()
+    }
+
+    pub fn restore_session(self: &Arc<Self>, file: account::SessionFile) {
+        self.spawn_request(PendingKind::Connecting, 45, async move {
+            Ok(TaskReply::Connected(account::restore(file).await?))
+        });
+    }
+
+    pub fn login(self: &Arc<Self>) {
+        let file = {
+            let st = self.state.lock().unwrap();
+            st.session_file.clone().filter(|_| st.remember)
+        };
+        self.spawn_request(PendingKind::Connecting, 300, async move {
+            Ok(TaskReply::Connected(account::login(file).await?))
+        });
+    }
+
+    pub fn cancel_pending(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.pending_id += 1;
+        st.pending_kind = None;
+        st.transfer_when_ready = false;
+    }
+
+    pub fn set_remember(&self, remember: bool) {
+        self.state.lock().unwrap().remember = remember;
+    }
+
+    pub fn set_appearance(&self, ctx: &egui::Context, theme: Appearance) {
+        theme.apply(ctx);
+        let mut st = self.state.lock().unwrap();
+        st.appearance = theme;
+        if let Err(err) = theme.save() {
+            st.error = Some(format!("Could not save your appearance preference. {err}"));
+        }
+    }
+
+    pub fn set_ui_language(self: &Arc<Self>, code: String, display_name: String) {
+        if code.eq_ignore_ascii_case("EN") {
+            let english = UiStrings::english();
+            let ctx = {
+                let mut st = self.state.lock().unwrap();
+                st.ui_lang_request_id += 1;
+                st.ui_translating = None;
+                st.config.ui_lang = "EN".to_owned();
+                let _ = st.config.save_ui_lang();
+                st.ui = english.clone();
+                st.error = None;
+                st.egui_ctx.clone()
+            };
+            self.sync_tray_labels(&english);
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
+            return;
+        }
+
+        let (translator, req_id, ctx) = {
+            let mut st = self.state.lock().unwrap();
+            let Some(translator) = st.translator.clone() else {
+                let msg = st.ui.sign_in_required_for_lang.clone();
+                st.notice = Some((msg, Instant::now()));
+                return;
+            };
+            st.ui_lang_request_id += 1;
+            st.ui_translating = Some(display_name);
+            st.error = None;
+            if let Some(ctx) = &st.egui_ctx {
+                ctx.request_repaint();
+            }
+            (translator, st.ui_lang_request_id, st.egui_ctx.clone())
+        };
+        if let Some(ctx) = ctx {
+            ctx.request_repaint();
+        }
+
+        let ctrl = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let outcome = account::timed(
+                Duration::from_secs(90),
+                i18n::translate_ui(&translator, &code),
+            )
+            .await;
+
+            let mut tray_labels: Option<UiStrings> = None;
+            let ctx = {
+                let mut st = ctrl.state.lock().unwrap();
+                if st.ui_lang_request_id != req_id {
+                    return;
+                }
+                st.ui_translating = None;
+                match outcome {
+                    Ok(translated) => {
+                        st.config.ui_lang = code.clone();
+                        let _ = st.config.save_ui_lang();
+                        let _ = i18n::save_cached_ui(&code, &translated);
+                        st.ui = translated.clone();
+                        tray_labels = Some(translated);
+                    }
+                    Err(err) if account::needs_login(&err) => {
+                        st.translator = None;
+                        st.error = Some(st.ui.sign_in_again.clone());
+                    }
+                    Err(err) => {
+                        st.error = Some(format!("{err:#}"));
+                    }
+                }
+                st.egui_ctx.clone()
+            };
+            if let Some(labels) = tray_labels {
+                ctrl.sync_tray_labels(&labels);
+            }
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn sync_tray_labels(&self, ui: &UiStrings) {
+        if let Some(tray) = self.tray.lock().unwrap().as_ref() {
+            tray.sync_labels(
+                self.runtime.handle(),
+                ui.tray_open.clone(),
+                ui.tray_capture.clone(),
+                ui.tray_quit.clone(),
+            );
+        }
+    }
+
+    pub fn set_target(self: &Arc<Self>, target: usize) {
+        let mut st = self.state.lock().unwrap();
+        if st.config.target == target {
+            return;
+        }
+        st.config.target = target;
+        let _ = st.config.save_target();
+        self.schedule_translation_locked(&mut st, Duration::ZERO);
+    }
+
+    pub fn set_source_from_ui(&self, source: String, delay: Duration) -> u64 {
+        let mut st = self.state.lock().unwrap();
+        st.source = source;
+        st.source_rev += 1;
+        st.pending_clipboard_pull = None;
+        self.schedule_translation_locked(&mut st, delay);
+        st.source_rev
+    }
+
+    pub fn schedule_immediate_translation(&self) {
+        let mut st = self.state.lock().unwrap();
+        self.schedule_translation_locked(&mut st, Duration::ZERO);
+    }
+
+    pub fn copy_result(&self) {
+        let text = {
+            let st = self.state.lock().unwrap();
+            st.result.as_ref().map(|r| r.text.clone())
+        };
+        if let Some(text) = text {
+            match self.clipboard.write_persistent(&text) {
+                Ok(()) => {
+                    self.state.lock().unwrap().copied = true;
+                }
+                Err(err) => {
+                    self.state.lock().unwrap().error = Some(format!("{err:#}"));
+                }
+            }
+        }
+    }
+
+    pub fn tick_clipboard_pull_on_focus(&self, focused: bool) {
+        let should_try = {
+            let mut st = self.state.lock().unwrap();
+            let Some(deadline) = st.pending_clipboard_pull else {
+                return;
+            };
+            if Instant::now() > deadline {
+                st.pending_clipboard_pull = None;
+                return;
+            }
+            if !focused {
+                if let Some(ctx) = &st.egui_ctx {
+                    ctx.request_repaint_after(Duration::from_millis(35));
+                }
+                return;
+            }
+            true
+        };
+
+        if should_try {
+            match self.clipboard.read_foreground() {
+                Ok(text) if !text.trim().is_empty() => {
+                    let mut st = self.state.lock().unwrap();
+                    st.pending_clipboard_pull = None;
+                    if !self.clipboard.is_recent_self_write(&text) {
+                        st.source = text;
+                        st.source_rev += 1;
+                        self.schedule_translation_locked(&mut st, Duration::ZERO);
+                    }
+                }
+                _ => {
+                    let st = self.state.lock().unwrap();
+                    if let Some(ctx) = &st.egui_ctx {
+                        ctx.request_repaint_after(Duration::from_millis(40));
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn pull_clipboard_into_source(&self) {
+        match self.clipboard.read_foreground() {
+            Ok(text) if !text.trim().is_empty() => {
+                let mut st = self.state.lock().unwrap();
+                st.source = text;
+                st.source_rev += 1;
+                st.focus_source = true;
+                self.schedule_translation_locked(&mut st, Duration::ZERO);
+            }
+            Ok(_) => {
+                let mut st = self.state.lock().unwrap();
+                let msg = st.ui.empty_clipboard.clone();
+                st.notice = Some((msg, Instant::now()));
+            }
+            Err(err) => {
+                let mut st = self.state.lock().unwrap();
+                st.error = Some(format!("{err:#}"));
+            }
+        }
+    }
+
+    /// Triggers `Transfer` (or `Enter`): copies translation, hides window to background, and pastes `Ctrl+V`.
+    pub fn request_transfer(self: &Arc<Self>, ctx: &egui::Context) {
+        let (ready_text, should_flush) = {
+            let mut st = self.state.lock().unwrap();
+            if st.translator.is_none() || st.source.trim().is_empty() {
+                return;
+            }
+            if st.pending_kind.is_none()
+                && st.translate_at.is_none()
+                && let Some(res) = &st.result
+            {
+                (Some(res.text.clone()), false)
+            } else {
+                st.transfer_when_ready = true;
+                let flush = st.pending_kind.is_none();
+                if flush {
+                    st.translate_at = Some(Instant::now());
+                }
+                (None, flush)
+            }
+        };
+
+        if let Some(text) = ready_text {
+            self.finish_transfer_and_close(ctx, &text);
+        } else if should_flush {
+            self.tick(ctx);
+        }
+    }
+
+    fn finish_transfer_and_close(&self, ctx: &egui::Context, text: &str) {
+        if let Err(err) = self.clipboard.write_persistent(text) {
+            let mut st = self.state.lock().unwrap();
+            st.transfer_when_ready = false;
+            st.error = Some(format!("{err:#}"));
+            return;
+        }
+        {
+            let mut st = self.state.lock().unwrap();
+            st.transfer_when_ready = false;
+            st.copied = true;
+            st.pending_paste = true;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    pub fn disconnect(&self) {
+        let mut st = self.state.lock().unwrap();
+        if let Some(file) = &st.session_file
+            && let Err(err) = file.forget()
+        {
+            st.error = Some(format!("Could not remove the saved session. {err}"));
+            return;
+        }
+        st.translator = None;
+        st.pending_id += 1;
+        st.pending_kind = None;
+        st.translate_at = None;
+        st.transfer_when_ready = false;
+        st.result = None;
+        st.source.clear();
+        st.source_rev += 1;
+        st.copied = false;
+        st.error = None;
+    }
+
+    pub fn tick(self: &Arc<Self>, ctx: &egui::Context) {
+        let work = {
+            let mut st = self.state.lock().unwrap();
+            let Some(deadline) = st.translate_at else {
+                return;
+            };
+            let wait = deadline.saturating_duration_since(Instant::now());
+            if !wait.is_zero() {
+                ctx.request_repaint_after(wait);
+                return;
+            }
+            st.translate_at = None;
+            let Some(translator) = st.translator.clone() else {
+                return;
+            };
+            let source = st.source.clone();
+            let target = deepl::TARGET_LANGUAGES[st.config.target].code;
+            (translator, source, target)
+        };
+
+        let (translator, source, target) = work;
+        self.spawn_request(PendingKind::Translating, 90, async move {
+            translator
+                .translate(&source, target)
+                .await
+                .map(TaskReply::Translation)
+        });
+    }
+
+    fn schedule_translation_locked(&self, st: &mut AppState, delay: Duration) {
+        st.pending_id += 1;
+        if st.pending_kind == Some(PendingKind::Translating) {
+            st.pending_kind = None;
+        }
+        st.result = None;
+        st.error = None;
+        st.copied = false;
+        st.translate_at = None;
+        if !st.source.trim().is_empty() {
+            let deadline = Instant::now() + delay;
+            st.translate_at = Some(deadline);
+            if let Some(ctx) = &st.egui_ctx {
+                ctx.request_repaint_after(delay);
+            }
+        } else {
+            st.transfer_when_ready = false;
+        }
+    }
+
+    fn spawn_request(
+        self: &Arc<Self>,
+        kind: PendingKind,
+        seconds: u64,
+        work: impl Future<Output = anyhow::Result<TaskReply>> + Send + 'static,
+    ) {
+        let id = {
+            let mut st = self.state.lock().unwrap();
+            st.pending_id += 1;
+            st.pending_kind = Some(kind);
+            st.error = None;
+            if let Some(ctx) = &st.egui_ctx {
+                ctx.request_repaint();
+            }
+            st.pending_id
+        };
+
+        let ctrl = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let reply = account::timed(Duration::from_secs(seconds), work).await;
+            ctrl.apply_reply(id, reply);
+        });
+    }
+
+    fn apply_reply(&self, id: u64, reply: anyhow::Result<TaskReply>) {
+        let mut close_and_paste: Option<(egui::Context, String)> = None;
+        let ctx_to_repaint = {
+            let mut st = self.state.lock().unwrap();
+            if st.pending_id != id {
+                return;
+            }
+            st.pending_kind = None;
+            match reply {
+                Ok(TaskReply::Translation(result)) => {
+                    let transfer_text = if st.transfer_when_ready {
+                        Some(result.text.clone())
+                    } else {
+                        None
+                    };
+                    st.result = Some(result);
+                    if let Some(text) = transfer_text
+                        && let Some(ctx) = st.egui_ctx.clone()
+                    {
+                        close_and_paste = Some((ctx, text));
+                    }
+                }
+                Ok(TaskReply::Connected(client)) => {
+                    st.translator = Some(Arc::new(deepl::Translator::new(client)));
+                    self.schedule_translation_locked(&mut st, Duration::ZERO);
+                }
+                Err(err) if account::needs_login(&err) => {
+                    st.translator = None;
+                    st.translate_at = None;
+                    st.transfer_when_ready = false;
+                    st.error = Some(st.ui.sign_in_again.clone());
+                }
+                Err(err) => {
+                    st.transfer_when_ready = false;
+                    st.error = Some(format!("{err:#}"));
+                }
+            }
+            st.egui_ctx.clone()
+        };
+
+        if let Some((ctx, text)) = close_and_paste {
+            self.finish_transfer_and_close(&ctx, &text);
+        }
+        if let Some(ctx) = ctx_to_repaint {
+            ctx.request_repaint();
+        }
+    }
+}
+
+enum TaskReply {
+    Connected(account::Client),
+    Translation(deepl::TranslationResult),
+}
