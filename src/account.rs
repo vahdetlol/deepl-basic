@@ -18,12 +18,31 @@ pub type Client = AuthClient<reqwest::Client>;
 pub struct SessionFile(PathBuf);
 
 pub fn config_dir() -> Option<PathBuf> {
-    let dir = std::env::var_os("XDG_CONFIG_HOME")
+    let legacy = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|v| PathBuf::from(v).join(".config")))
-        .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))?;
-    Some(dir.join("deepl-basic"))
+        .map(|dir| dir.join("deepl-basic"));
+
+    #[cfg(target_os = "linux")]
+    let native = std::env::home_dir().map(|home| home.join(".config"));
+    #[cfg(target_os = "macos")]
+    let native = std::env::home_dir().map(|home| home.join("Library/Application Support"));
+    #[cfg(windows)]
+    let native = std::env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+
+    let native = native.map(|dir| dir.join("deepl-basic"));
+    #[cfg(not(target_os = "linux"))]
+    if native.as_ref().is_some_and(|dir| dir.is_dir()) {
+        return native;
+    }
+
+    #[cfg(target_os = "linux")]
+    return legacy.or(native);
+    #[cfg(not(target_os = "linux"))]
+    legacy.filter(|dir| dir.is_dir()).or(native)
 }
 
 impl SessionFile {

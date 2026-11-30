@@ -6,14 +6,15 @@ mod clipboard;
 mod config;
 mod controller;
 mod deepl;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+mod desktop;
 mod hotkey;
 mod i18n;
 mod ipc;
-#[cfg(target_os = "linux")]
-mod linux_window;
 mod logo;
 mod paste;
 mod tray;
+mod window;
 
 use appearance::Appearance;
 use config::{CloseAction, TransferMode};
@@ -126,7 +127,12 @@ impl DeepLApp {
                     });
             });
 
-            ui.menu_button(&snap.ui.ctrl_cc_menu, |ui| {
+            let shortcut_label = if cfg!(target_os = "macos") {
+                "⌘C+C"
+            } else {
+                &snap.ui.ctrl_cc_menu
+            };
+            ui.menu_button(shortcut_label, |ui| {
                 for mode in TransferMode::ALL {
                     if ui
                         .selectable_label(
@@ -468,13 +474,6 @@ impl DeepLApp {
             self.source_draft.clone_from(snap.source.as_ref());
             self.last_source_rev = snap.source_rev;
         }
-        #[cfg(not(target_os = "linux"))]
-        if self.controller.take_window_activation() {
-            ui.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
-        }
-
         egui::Panel::top("top_bar").show(ui, |ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.settings(ui, &snap);
@@ -528,72 +527,12 @@ fn window_viewport() -> egui::ViewportBuilder {
         .with_icon(Arc::new(logo::window_icon()))
 }
 
-#[cfg(not(target_os = "linux"))]
-impl eframe::App for DeepLApp {
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
-        input.max_texture_side = Some(input.max_texture_side.unwrap_or(4096).min(4096));
-    }
-
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.ui(ui);
-    }
-}
-
-#[cfg(target_os = "linux")]
-use linux_window::run_window;
-
-#[cfg(not(target_os = "linux"))]
-fn run_window(controller: Arc<AppController>) -> eframe::Result {
-    let options = eframe::NativeOptions {
-        viewport: window_viewport(),
-        dithering: false,
-        ..Default::default()
-    };
-    eframe::run_native(
-        "DeepL Basic",
-        options,
-        Box::new(move |cc| {
-            use raw_window_handle::HasDisplayHandle as _;
-            controller.on_window_opened(&cc.egui_ctx, cc.display_handle().ok());
-            Ok(Box::new(DeepLApp::new(controller)))
-        }),
-    )
-}
-
 fn main() -> anyhow::Result<()> {
     let cmd = ipc::InstanceCommand::from_args();
-    if ipc::notify_existing_instance(cmd) {
+    let Some(mut instance) = ipc::Instance::claim(cmd)? else {
         return Ok(());
-    }
-
+    };
     let start_background =
-        std::env::args().any(|a| matches!(a.as_str(), "--background" | "--minimized"));
-    let controller = AppController::new()?;
-    if cmd == ipc::InstanceCommand::Translate {
-        controller.trigger_explicit_capture();
-    }
-
-    let mut show_next = !start_background;
-    loop {
-        if controller.should_quit() {
-            break;
-        }
-        if show_next {
-            if let Err(err) = run_window(Arc::clone(&controller)) {
-                eprintln!("Could not run the DeepL Basic window: {err}");
-            }
-            controller.on_window_closed();
-            controller.run_pending_paste_if_any();
-            if controller.should_quit() {
-                break;
-            }
-        }
-        show_next = true;
-        if !controller.wait_for_wakeup() {
-            break;
-        }
-    }
-
-    controller.shutdown();
-    Ok(())
+        std::env::args_os().any(|arg| arg == "--background" || arg == "--minimized");
+    window::run(&mut instance, cmd, start_background)
 }

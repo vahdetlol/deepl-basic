@@ -1,4 +1,6 @@
-use anyhow::{Context, Result, anyhow};
+use anyhow::Result;
+#[cfg(target_os = "linux")]
+use anyhow::{Context, anyhow};
 use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
@@ -58,7 +60,7 @@ impl PasteInjector {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            anyhow::bail!("Automatic paste is unsupported on this platform (translation copied to clipboard).")
+            crate::desktop::paste()
         }
     }
 
