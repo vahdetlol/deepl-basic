@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=DeepL Basic
+Comment=Desktop translator for DeepL
+Exec=deepl-basic
+Icon=deepl-basic
+Terminal=false
+Categories=Utility;Office;Translation;
+StartupWMClass=deepl-basic

@@ -10,6 +10,7 @@ mod fonts;
 mod hotkey;
 mod i18n;
 mod ipc;
+mod logo;
 mod paste;
 mod tray;
 
@@ -23,6 +24,8 @@ struct DeepLApp {
     controller: Arc<AppController>,
     source_draft: String,
     last_source_rev: u64,
+    logo_texture: Option<egui::TextureHandle>,
+    logo_dark_mode: Option<bool>,
 }
 
 impl DeepLApp {
@@ -32,10 +35,38 @@ impl DeepLApp {
             controller,
             source_draft: snap.source,
             last_source_rev: snap.source_rev,
+            logo_texture: None,
+            logo_dark_mode: None,
         }
     }
 
+    fn ensure_logo_texture(&mut self, ui: &egui::Ui) -> &egui::TextureHandle {
+        let dark = ui.visuals().dark_mode;
+        if self.logo_texture.is_none() || self.logo_dark_mode != Some(dark) {
+            let fg = if dark {
+                ui.visuals().strong_text_color()
+            } else {
+                egui::Color32::BLACK
+            };
+            let tex = ui.ctx().load_texture(
+                "deepl_basic_logo",
+                logo::ui_color_image(fg),
+                egui::TextureOptions::LINEAR,
+            );
+            self.logo_texture = Some(tex);
+            self.logo_dark_mode = Some(dark);
+        }
+        self.logo_texture.as_ref().expect("logo texture initialized")
+    }
+
     fn sign_in(&mut self, ui: &mut egui::Ui, snap: &AppSnapshot) {
+        let logo_tex = self.ensure_logo_texture(ui).clone();
+        ui.add(
+            egui::Image::new(&logo_tex)
+                .fit_to_exact_size(egui::vec2(38.0, 38.0))
+                .alt_text("DeepL Basic"),
+        );
+        ui.add_space(8.0);
         ui.heading(&snap.ui.connect_heading);
         ui.label(&snap.ui.connect_subtitle);
         ui.add_space(10.0);
@@ -416,8 +447,17 @@ impl eframe::App for DeepLApp {
                     .inner_margin(egui::Margin::symmetric(14, 6)),
             )
             .show(ui, |ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    self.settings_logo(ui, &snap);
+                let logo_tex = self.ensure_logo_texture(ui).clone();
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Image::new(&logo_tex)
+                            .fit_to_exact_size(egui::vec2(22.0, 22.0))
+                            .alt_text("DeepL Basic"),
+                    );
+                    ui.strong("DeepL Basic");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        self.settings_logo(ui, &snap);
+                    });
                 });
             });
 
@@ -483,7 +523,8 @@ fn run_window(controller: Arc<AppController>) -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([840.0, 510.0])
             .with_min_inner_size([340.0, 380.0])
-            .with_app_id("deepl-basic"),
+            .with_app_id("deepl-basic")
+            .with_icon(Arc::new(logo::window_icon())),
         ..Default::default()
     };
     eframe::run_native(

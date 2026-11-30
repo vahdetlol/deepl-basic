@@ -24,3 +24,14 @@ cargo build --release --locked
 ```
 
 Derlenmiş dosya Rust kurulumu gerektirmez. Linux’ta X11 veya Wayland masaüstü oturumu ve OpenGL destekli bir sürücü gerekir. Giriş için bir tarayıcı ve internet bağlantısı gerekir.
+
+### Masaüstü ikonu (Linux / Wayland)
+
+Linux’ta pencere ve sistem tepsisi ikonları doğrudan ikili dosyaya gömülüdür. Wayland oturumlarında başlatıcı ve görev çubuğu ikonu için masaüstü girdisi ve PNG ikonu kopyalayabilirsiniz:
+
+```sh
+install -Dm644 assets/logo.png ~/.local/share/icons/deepl-basic.png
+install -Dm644 assets/deepl-basic.desktop ~/.local/share/applications/deepl-basic.desktop
+```
+
+Windows derlemelerinde uygulama ikonu `build.rs` üzerinden `assets/logo.ico` ile `.exe` dosyasına gömülür; pencere ve görev çubuğu ikonu tüm platformlarda (Windows, Linux, macOS) çalışma zamanında da ayarlanır.

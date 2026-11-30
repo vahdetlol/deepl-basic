@@ -90,7 +90,7 @@ impl ksni::Tray for DeepLTray {
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        vec![tray_icon_pixmap()]
+        vec![crate::logo::tray_icon()]
     }
 
     fn tool_tip(&self) -> ksni::ToolTip {
@@ -135,45 +135,5 @@ impl ksni::Tray for DeepLTray {
             }
             .into(),
         ]
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn tray_icon_pixmap() -> ksni::Icon {
-    const SIZE: usize = 32;
-    let mut data = vec![0u8; SIZE * SIZE * 4];
-    let bg = [0xff, 0x2c, 0x56, 0x47];
-    let fg = [0xff, 0xf8, 0xf7, 0xf2];
-
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let idx = (y * SIZE + x) * 4;
-            let dx = x.min(SIZE - 1 - x);
-            let dy = y.min(SIZE - 1 - y);
-            let inside = if dx < 6 && dy < 6 {
-                let cx = (6 - dx) as i32;
-                let cy = (6 - dy) as i32;
-                cx * cx + cy * cy <= 36
-            } else {
-                true
-            };
-            if !inside {
-                continue;
-            }
-            let is_glyph = ((8..=11).contains(&x) && (7..=24).contains(&y))
-                || ((8..=18).contains(&x) && ((7..=10).contains(&y) || (21..=24).contains(&y)))
-                || ((19..=23).contains(&x)
-                    && (10..=21).contains(&y)
-                    && !(x == 23 && (y == 10 || y == 21)))
-                    && !((12..=19).contains(&x) && (11..=20).contains(&y));
-            let color = if is_glyph { fg } else { bg };
-            data[idx..idx + 4].copy_from_slice(&color);
-        }
-    }
-
-    ksni::Icon {
-        width: SIZE as i32,
-        height: SIZE as i32,
-        data,
     }
 }
