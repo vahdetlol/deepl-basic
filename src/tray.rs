@@ -1,3 +1,4 @@
+#[cfg(target_os = "linux")]
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug)]
@@ -7,12 +8,12 @@ pub enum TrayAction {
     Quit,
 }
 
-#[derive(Clone)]
+#[cfg(target_os = "linux")]
 pub struct TrayController {
-    #[cfg(target_os = "linux")]
     handle: Option<ksni::Handle<DeepLTray>>,
 }
 
+#[cfg(target_os = "linux")]
 impl TrayController {
     pub fn spawn(
         runtime: &tokio::runtime::Handle,
@@ -21,29 +22,21 @@ impl TrayController {
         quit_label: String,
         on_action: Arc<dyn Fn(TrayAction) + Send + Sync>,
     ) -> Self {
-        #[cfg(target_os = "linux")]
-        {
-            use ksni::TrayMethods as _;
-            let tray = DeepLTray {
-                open_label,
-                capture_label,
-                quit_label,
-                on_action,
-            };
-            let handle = runtime.block_on(async move {
-                tray.disable_dbus_name(ashpd::is_sandboxed())
-                    .assume_sni_available(true)
-                    .spawn()
-                    .await
-                    .ok()
-            });
-            Self { handle }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (runtime, open_label, capture_label, quit_label, on_action);
-            Self {}
-        }
+        use ksni::TrayMethods as _;
+        let tray = DeepLTray {
+            open_label,
+            capture_label,
+            quit_label,
+            on_action,
+        };
+        let handle = runtime.block_on(async move {
+            tray.disable_dbus_name(ashpd::is_sandboxed())
+                .assume_sni_available(true)
+                .spawn()
+                .await
+                .ok()
+        });
+        Self { handle }
     }
 
     pub fn sync_labels(
@@ -53,7 +46,6 @@ impl TrayController {
         capture_label: String,
         quit_label: String,
     ) {
-        #[cfg(target_os = "linux")]
         if let Some(handle) = self.handle.clone() {
             runtime.spawn(async move {
                 let _ = handle
@@ -66,8 +58,6 @@ impl TrayController {
                     .await;
             });
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = (runtime, open_label, capture_label, quit_label);
     }
 }
 

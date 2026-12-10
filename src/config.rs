@@ -2,6 +2,7 @@ use crate::{account::config_dir, deepl};
 use std::{
     fs,
     io::{self, Write},
+    path::Path,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -140,9 +141,16 @@ fn read_trimmed(name: &str) -> Option<String> {
 
 fn write_atomic(name: &str, bytes: &[u8]) -> io::Result<()> {
     let dir = config_dir().ok_or_else(|| io::Error::other("No user configuration directory."))?;
-    fs::create_dir_all(&dir)?;
-    let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+    write_file_atomic(&dir.join(name), bytes)
+}
+
+pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other("No parent directory."))?;
+    fs::create_dir_all(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
     file.write_all(bytes)?;
-    file.persist(dir.join(name))?;
+    file.persist(path)?;
     Ok(())
 }
