@@ -177,6 +177,20 @@ fn spawn_evdev_watcher(runtime: &tokio::runtime::Handle, handle: Arc<HotkeyHandl
 
 #[cfg(target_os = "linux")]
 fn spawn_wayland_watcher(handle: Arc<HotkeyHandle>) {
+    std::thread::Builder::new()
+        .name("wayland-clipboard-watch".into())
+        .spawn(move || {
+            watch_wayland(Arc::clone(&handle));
+            // Some compositors expose clipboard changes only through XWayland.
+            if std::env::var_os("DISPLAY").is_some_and(|display| !display.is_empty()) {
+                spawn_x11_watcher(handle);
+            }
+        })
+        .ok();
+}
+
+#[cfg(target_os = "linux")]
+fn watch_wayland(handle: Arc<HotkeyHandle>) {
     use crate::clipboard::text_fingerprint;
     use wayland_client::{
         Connection, Dispatch, QueueHandle, event_created_child,
@@ -356,50 +370,45 @@ fn spawn_wayland_watcher(handle: Arc<HotkeyHandle>) {
         ]);
     }
 
-    std::thread::Builder::new()
-        .name("wayland-clipboard-watch".into())
-        .spawn(move || {
-            let Ok(conn) = Connection::connect_to_env() else {
-                return;
-            };
-            let Ok((globals, mut queue)) = registry_queue_init::<WatchState>(&conn) else {
-                return;
-            };
-            let qh = queue.handle();
-            let Ok(seat) = globals.bind::<WlSeat, _, _>(&qh, 1..=9, ()) else {
-                return;
-            };
+    let Ok(conn) = Connection::connect_to_env() else {
+        return;
+    };
+    let Ok((globals, mut queue)) = registry_queue_init::<WatchState>(&conn) else {
+        return;
+    };
+    let qh = queue.handle();
+    let Ok(seat) = globals.bind::<WlSeat, _, _>(&qh, 1..=9, ()) else {
+        return;
+    };
 
-            let mut state = WatchState {
-                handle: Arc::clone(&handle),
-                last_copy: None,
-                primed: false,
-            };
+    let mut state = WatchState {
+        handle,
+        last_copy: None,
+        primed: false,
+    };
 
-            let bound_ext = globals
-                .bind::<ExtDataControlManagerV1, _, _>(&qh, 1..=1, ())
-                .ok()
-                .map(|mgr| mgr.get_data_device(&seat, &qh, ()));
-            let bound_wlr = if bound_ext.is_none() {
-                globals
-                    .bind::<ZwlrDataControlManagerV1, _, _>(&qh, 1..=2, ())
-                    .ok()
-                    .map(|mgr| mgr.get_data_device(&seat, &qh, ()))
-            } else {
-                None
-            };
+    let bound_ext = globals
+        .bind::<ExtDataControlManagerV1, _, _>(&qh, 1..=1, ())
+        .ok()
+        .map(|mgr| mgr.get_data_device(&seat, &qh, ()));
+    let bound_wlr = if bound_ext.is_none() {
+        globals
+            .bind::<ZwlrDataControlManagerV1, _, _>(&qh, 1..=2, ())
+            .ok()
+            .map(|mgr| mgr.get_data_device(&seat, &qh, ()))
+    } else {
+        None
+    };
 
-            if bound_ext.is_none() && bound_wlr.is_none() {
-                return;
-            }
-            if queue.roundtrip(&mut state).is_err() {
-                return;
-            }
+    if bound_ext.is_none() && bound_wlr.is_none() {
+        return;
+    }
+    if queue.roundtrip(&mut state).is_err() {
+        return;
+    }
 
-            while queue.blocking_dispatch(&mut state).is_ok() {}
-            drop((bound_ext, bound_wlr));
-        })
-        .ok();
+    while queue.blocking_dispatch(&mut state).is_ok() {}
+    drop((bound_ext, bound_wlr));
 }
 
 #[cfg(target_os = "linux")]

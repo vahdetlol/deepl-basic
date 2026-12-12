@@ -29,6 +29,13 @@ impl PasteInjector {
         #[cfg(target_os = "linux")]
         {
             if !crate::clipboard::is_wayland_session() {
+                // XWayland can route XTEST through the remote desktop portal.
+                // Use the local virtual keyboard when running under Wayland.
+                if std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland") {
+                    return self.paste_uinput().await.context(
+                        "Automatic paste unavailable. Translation copied to clipboard.",
+                    );
+                }
                 return tokio::task::spawn_blocking(paste_x11)
                     .await
                     .context("X11 paste task failed")?;
