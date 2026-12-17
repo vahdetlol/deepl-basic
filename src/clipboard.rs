@@ -107,7 +107,7 @@ impl ClipboardBridge {
                     "This Wayland desktop does not expose the background clipboard. Paste into DeepL Basic directly."
                 );
             }
-            return self.read_arboard();
+            self.read_arboard()
         }
         #[cfg(not(target_os = "linux"))]
         {

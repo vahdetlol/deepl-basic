@@ -16,7 +16,7 @@ pub fn window_icon() -> IconData {
 #[cfg(target_os = "linux")]
 pub fn tray_icon() -> ksni::Icon {
     let mut data = LOGO_RGBA.to_vec();
-    for pixel in data.chunks_exact_mut(4) {
+    for pixel in data.as_chunks_mut::<4>().0 {
         pixel.rotate_right(1);
     }
     ksni::Icon {

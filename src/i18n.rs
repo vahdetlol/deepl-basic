@@ -1,12 +1,7 @@
 use crate::{account::config_dir, appearance::Appearance, config::TransferMode, deepl};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::{
-    fs,
-    future::Future,
-    io::Write as _,
-    pin::Pin,
-};
+use std::{fs, future::Future, io::Write as _, pin::Pin};
 
 const CORE_COUNT: usize = 46;
 
@@ -108,8 +103,8 @@ impl UiStrings {
             retry: "Retry".into(),
             sign_in_again: "Please sign in to DeepL again.".into(),
             translating_ui: "Translating interface…".into(),
-            sign_in_required_for_lang:
-                "Sign in with DeepL first to translate the interface.".into(),
+            sign_in_required_for_lang: "Sign in with DeepL first to translate the interface."
+                .into(),
             empty_clipboard: "No text found in clipboard.".into(),
             tray_open: "Open DeepL Basic".into(),
             tray_capture: "Translate clipboard".into(),

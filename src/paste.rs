@@ -32,9 +32,10 @@ impl PasteInjector {
                 // XWayland can route XTEST through the remote desktop portal.
                 // Use the local virtual keyboard when running under Wayland.
                 if std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland") {
-                    return self.paste_uinput().await.context(
-                        "Automatic paste unavailable. Translation copied to clipboard.",
-                    );
+                    return self
+                        .paste_uinput()
+                        .await
+                        .context("Automatic paste unavailable. Translation copied to clipboard.");
                 }
                 return tokio::task::spawn_blocking(paste_x11)
                     .await
@@ -77,9 +78,7 @@ impl PasteInjector {
 
         let uinput = Arc::clone(&self.uinput);
         tokio::task::spawn_blocking(move || -> Result<()> {
-            let mut guard = uinput
-                .lock()
-                .map_err(|_| anyhow!("uinput lock poisoned"))?;
+            let mut guard = uinput.lock().map_err(|_| anyhow!("uinput lock poisoned"))?;
             if guard.is_none() {
                 let mut keys = AttributeSet::<KeyCode>::new();
                 keys.insert(KeyCode::KEY_LEFTCTRL);
@@ -131,7 +130,10 @@ impl PasteInjector {
                 opts = opts.set_restore_token(t.as_str());
             }
             proxy.select_devices(&session, opts).await?;
-            let selected = proxy.start(&session, None, Default::default()).await?.response()?;
+            let selected = proxy
+                .start(&session, None, Default::default())
+                .await?
+                .response()?;
             if !selected.devices().contains(DeviceType::Keyboard) {
                 anyhow::bail!("RemoteDesktop keyboard permission denied");
             }
@@ -313,9 +315,7 @@ fn paste_wayland_virtual_keyboard() -> Result<()> {
         registry_queue_init::<VkState>(&conn).context("Could not read Wayland registry")?;
     let qh = queue.handle();
 
-    let seat: WlSeat = globals
-        .bind(&qh, 1..=9, ())
-        .context("wl_seat not found")?;
+    let seat: WlSeat = globals.bind(&qh, 1..=9, ()).context("wl_seat not found")?;
     let manager: ZwpVirtualKeyboardManagerV1 = globals
         .bind(&qh, 1..=1, ())
         .context("zwp_virtual_keyboard_manager_v1 not supported")?;
@@ -326,7 +326,11 @@ fn paste_wayland_virtual_keyboard() -> Result<()> {
     let mut file = std::fs::File::from(fd);
     file.write_all(KEYMAP)?;
     file.flush()?;
-    vk.keymap(KeymapFormat::XkbV1 as u32, file.as_fd(), KEYMAP.len() as u32);
+    vk.keymap(
+        KeymapFormat::XkbV1 as u32,
+        file.as_fd(),
+        KEYMAP.len() as u32,
+    );
     queue
         .roundtrip(&mut VkState)
         .context("Virtual keyboard rejected")?;
@@ -346,4 +350,44 @@ fn paste_wayland_virtual_keyboard() -> Result<()> {
     vk.destroy();
     let _ = queue.roundtrip(&mut VkState);
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "requires isolated Xvfb"]
+fn x11_paste_sends_one_balanced_ctrl_v() {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::{Event, xproto::*};
+    assert_eq!(std::env::var("DEEPL_TEST_XVFB").as_deref(), Ok("1"));
+    let (conn, screen) = x11rb::connect(None).unwrap();
+    let root = conn.setup().roots[screen].root;
+    let events = EventMask::KEY_PRESS | EventMask::KEY_RELEASE;
+    conn.change_window_attributes(root, &ChangeWindowAttributesAux::new().event_mask(events))
+        .unwrap()
+        .check()
+        .unwrap();
+    conn.set_input_focus(InputFocus::PARENT, root, x11rb::CURRENT_TIME)
+        .unwrap()
+        .check()
+        .unwrap();
+    paste_x11().unwrap();
+    let mut keys = Vec::new();
+    while let Some(event) = conn.poll_for_event().unwrap() {
+        let (down, key) = match event {
+            Event::KeyPress(ev) => (true, ev.detail),
+            Event::KeyRelease(ev) => (false, ev.detail),
+            _ => continue,
+        };
+        let sym = conn
+            .get_keyboard_mapping(key, 1)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .keysyms[0];
+        keys.push((down, sym));
+    }
+    assert_eq!(
+        keys,
+        [(true, 0xffe3), (true, 0x76), (false, 0x76), (false, 0xffe3)]
+    );
 }

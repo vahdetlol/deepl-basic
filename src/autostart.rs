@@ -25,7 +25,9 @@ fn register_for_login(executable: &Path) -> Result<()> {
         .filter(|path| path.is_absolute())
         .or_else(|| std::env::home_dir().map(|home| home.join(".config")))
         .context("No desktop configuration directory.")?;
-    let executable = executable.to_str().context("Executable path is not UTF-8.")?;
+    let executable = executable
+        .to_str()
+        .context("Executable path is not UTF-8.")?;
     // The desktop entry parser unescapes the value before parsing the quoted argument.
     let executable = executable
         .replace('\\', r"\\\\")
@@ -49,7 +51,9 @@ fn register_for_login(executable: &Path) -> Result<()> {
 #[cfg(target_os = "macos")]
 fn register_for_login(executable: &Path) -> Result<()> {
     let home = std::env::home_dir().context("No home directory.")?;
-    let executable = executable.to_str().context("Executable path is not UTF-8.")?;
+    let executable = executable
+        .to_str()
+        .context("Executable path is not UTF-8.")?;
     anyhow::ensure!(
         !executable.contains("/AppTranslocation/"),
         "Move DeepL Basic.app to Applications before opening it."

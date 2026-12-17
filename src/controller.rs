@@ -160,6 +160,29 @@ pub struct AppController {
     tray: Mutex<Option<crate::tray::TrayController>>,
 }
 
+// Translation and clipboard ownership changes can both outlive the request.
+async fn paste_translation(
+    clipboard: &ClipboardBridge,
+    source: &str,
+    translation: &str,
+    is_current: impl Fn() -> bool,
+    paste: impl AsyncFnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let still_current = |expected: &str| -> anyhow::Result<bool> {
+        // Reading can block while the clipboard owner supplies the text.
+        Ok(is_current() && clipboard.read_background()? == expected && is_current())
+    };
+    if !still_current(source)? {
+        return Ok(());
+    }
+    clipboard.write_persistent(translation)?;
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    if still_current(translation)? {
+        paste().await?;
+    }
+    Ok(())
+}
+
 impl AppController {
     pub fn new(
         #[cfg(not(target_os = "linux"))] proxy: winit::event_loop::EventLoopProxy<AppEvent>,
@@ -457,7 +480,7 @@ impl AppController {
         target_idx: usize,
     ) {
         let target_code = deepl::TARGET_LANGUAGES[target_idx].code;
-        {
+        let id = {
             let mut st = self.state.lock().unwrap();
             st.source = source.clone();
             st.source_rev += 1;
@@ -469,10 +492,11 @@ impl AppController {
             st.transfer_when_ready = false;
             st.pending_id += 1;
             st.pending_kind = Some(PendingKind::Translating);
-        }
+            st.pending_clipboard_pull = None;
+            st.pending_id
+        };
 
         let ctrl = Arc::clone(self);
-        let id = self.state.lock().unwrap().pending_id;
         self.runtime.spawn(async move {
             let outcome = account::timed(
                 Duration::from_secs(90),
@@ -484,15 +508,22 @@ impl AppController {
                 Ok(res) => {
                     let hotkey = ctrl.hotkey.lock().unwrap().clone();
                     if let Some(hotkey) = hotkey {
-                        hotkey.wait_copy_modifier_released(Duration::from_millis(450)).await;
+                        hotkey
+                            .wait_copy_modifier_released(Duration::from_millis(450))
+                            .await;
                     }
-                    let write_res = ctrl.clipboard.write_persistent(&res.text);
-                    let paste_res = if write_res.is_ok() {
-                        tokio::time::sleep(Duration::from_millis(35)).await;
-                        ctrl.paste.paste_into_active_window().await
-                    } else {
-                        write_res
-                    };
+                    let paste_res = paste_translation(
+                        &ctrl.clipboard,
+                        &source,
+                        &res.text,
+                        || {
+                            let st = ctrl.state.lock().unwrap();
+                            st.pending_id == id
+                                && st.config.transfer_mode == TransferMode::DirectReplace
+                        },
+                        || ctrl.paste.paste_into_active_window(),
+                    )
+                    .await;
 
                     let mut st = ctrl.state.lock().unwrap();
                     if st.pending_id == id {
@@ -1035,4 +1066,46 @@ impl AppController {
 enum TaskReply {
     Connected(account::Client),
     Translation(deepl::TranslationResult),
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "requires isolated Xvfb"]
+fn direct_paste_respects_cancellation_and_clipboard_changes() {
+    assert_eq!(std::env::var("DEEPL_TEST_XVFB").as_deref(), Ok("1"));
+    assert!(!crate::clipboard::is_wayland_session());
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let clipboard = ClipboardBridge::new();
+        let pasted = std::cell::Cell::new(0);
+        let paste = async || {
+            pasted.set(pasted.get() + 1);
+            Ok(())
+        };
+        clipboard.write_persistent("new").unwrap();
+        paste_translation(&clipboard, "old", "stale", || true, paste)
+            .await
+            .unwrap();
+        paste_translation(&clipboard, "new", "cancelled", || false, paste)
+            .await
+            .unwrap();
+        assert_eq!(clipboard.read_background().unwrap(), "new");
+        assert_eq!(pasted.get(), 0);
+
+        let other = clipboard.clone();
+        let change = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            other.write_persistent("changed").unwrap();
+        });
+        paste_translation(&clipboard, "new", "translated", || true, paste)
+            .await
+            .unwrap();
+        change.await.unwrap();
+        assert_eq!(clipboard.read_background().unwrap(), "changed");
+        assert_eq!(pasted.get(), 0);
+        paste_translation(&clipboard, "changed", "final", || true, paste)
+            .await
+            .unwrap();
+        assert_eq!(clipboard.read_background().unwrap(), "final");
+        assert_eq!(pasted.get(), 1);
+    });
 }

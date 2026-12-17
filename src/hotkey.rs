@@ -14,7 +14,7 @@ pub struct HotkeyHandle {
     #[cfg(target_os = "linux")]
     ctrl_held: AtomicBool,
     runtime: tokio::runtime::Handle,
-    last_trigger: Mutex<Option<Instant>>,
+    last_trigger: Mutex<Option<(Instant, Option<u64>)>>,
     clipboard: Arc<ClipboardBridge>,
     on_double_copy: Arc<dyn Fn(Option<String>) + Send + Sync>,
 }
@@ -78,10 +78,16 @@ impl HotkeyHandle {
     fn fire_if_new(&self, pre_read_text: Option<String>) {
         if let Ok(mut guard) = self.last_trigger.lock() {
             let now = Instant::now();
-            if guard.is_some_and(|prev| now.duration_since(prev) < DEDUP_WINDOW) {
+            let fingerprint = pre_read_text
+                .as_deref()
+                .map(crate::clipboard::text_fingerprint);
+            if guard.is_some_and(|(prev, previous)| {
+                now.duration_since(prev) < DEDUP_WINDOW
+                    && (previous == fingerprint || previous.is_none() || fingerprint.is_none())
+            }) {
                 return;
             }
-            *guard = Some(now);
+            *guard = Some((now, fingerprint));
         }
         (self.on_double_copy)(pre_read_text);
     }
@@ -224,9 +230,11 @@ fn watch_wayland(handle: Arc<HotkeyHandle>) {
                 return;
             }
             let Ok(text) = self.handle.clipboard.read_background() else {
+                self.last_copy = None;
                 return;
             };
             if text.trim().is_empty() || self.handle.clipboard.is_recent_self_write(&text) {
+                self.last_copy = None;
                 return;
             }
             let now = Instant::now();
@@ -326,10 +334,8 @@ fn watch_wayland(handle: Arc<HotkeyHandle>) {
                     }
                     state.on_selection(has_offer);
                 }
-                ext_data_control_device_v1::Event::PrimarySelection { id } => {
-                    if let Some(offer) = id {
-                        offer.destroy();
-                    }
+                ext_data_control_device_v1::Event::PrimarySelection { id: Some(offer) } => {
+                    offer.destroy();
                 }
                 _ => {}
             }
@@ -356,10 +362,8 @@ fn watch_wayland(handle: Arc<HotkeyHandle>) {
                     }
                     state.on_selection(has_offer);
                 }
-                zwlr_data_control_device_v1::Event::PrimarySelection { id } => {
-                    if let Some(offer) = id {
-                        offer.destroy();
-                    }
+                zwlr_data_control_device_v1::Event::PrimarySelection { id: Some(offer) } => {
+                    offer.destroy();
                 }
                 _ => {}
             }
@@ -418,7 +422,7 @@ fn spawn_x11_watcher(handle: Arc<HotkeyHandle>) {
     use x11rb::protocol::{
         Event,
         xfixes::{self, ConnectionExt as _, SelectionEventMask},
-        xproto::{self, ConnectionExt as _},
+        xproto::ConnectionExt as _,
     };
 
     std::thread::Builder::new()
@@ -470,85 +474,214 @@ fn spawn_x11_watcher(handle: Arc<HotkeyHandle>) {
             let key_c = find_kc(0x0063);
             let _ = conn.flush();
 
-            let mut last_copy: Option<(u64, Instant)> = None;
+            let mut last_copy: Option<(u64, u32)> = None;
             let mut watch_until: Option<Instant> = None;
             let mut prev_c_down = true;
 
-            let handle_selection = |last_copy: &mut Option<(u64, Instant)>,
-                                    watch_until: &mut Option<Instant>,
-                                    prev_c_down: &mut bool| {
-                let Ok(text) = handle.clipboard.read_background() else {
-                    return;
-                };
-                if text.trim().is_empty() || handle.clipboard.is_recent_self_write(&text) {
-                    return;
-                }
-                let now = Instant::now();
-                let fingerprint = text_fingerprint(&text);
-                if let Some((prev_fingerprint, prev_at)) = last_copy
-                    && now.duration_since(*prev_at) <= DOUBLE_COPY_WINDOW
-                    && *prev_fingerprint == fingerprint
-                {
-                    *last_copy = None;
-                    *watch_until = None;
-                    handle.fire_if_new(Some(text));
-                } else {
-                    *last_copy = Some((fingerprint, now));
-                    *watch_until = Some(now + DOUBLE_COPY_WINDOW);
-                    *prev_c_down = true;
-                }
-            };
-
             loop {
-                while let Ok(Some(ev)) = conn.poll_for_event() {
-                    if let Event::XfixesSelectionNotify(notify) = ev
-                        && notify.subtype == xfixes::SelectionEvent::SET_SELECTION_OWNER
+                // Keep sampling until Ctrl is released, even after a successful pair.
+                let polling = key_c.is_some() && watch_until.is_some();
+                let event = if polling {
+                    conn.poll_for_event()
+                } else {
+                    conn.wait_for_event().map(Some)
+                };
+                match event {
+                    Ok(Some(Event::XfixesSelectionNotify(ev)))
+                        if ev.subtype == xfixes::SelectionEvent::SET_SELECTION_OWNER
+                            && ev.owner != x11rb::NONE =>
                     {
-                        handle_selection(&mut last_copy, &mut watch_until, &mut prev_c_down);
+                        // XWayland may announce ownership before the text is available.
+                        let mut text = handle.clipboard.read_background();
+                        if text.as_ref().map_or(true, |value| value.trim().is_empty()) {
+                            std::thread::sleep(Duration::from_millis(30));
+                            text = handle.clipboard.read_background();
+                        }
+                        let Ok(text) = text else {
+                            last_copy = None;
+                            continue;
+                        };
+                        if text.trim().is_empty() || handle.clipboard.is_recent_self_write(&text) {
+                            last_copy = None;
+                            continue;
+                        }
+                        let fingerprint = text_fingerprint(&text);
+                        // Measure the interval on the X server, independent of clipboard latency.
+                        if last_copy.is_some_and(|(previous, time)| {
+                            previous == fingerprint
+                                && Duration::from_millis(ev.timestamp.wrapping_sub(time).into())
+                                    <= DOUBLE_COPY_WINDOW
+                        }) {
+                            last_copy = None;
+                            handle.fire_if_new(Some(text));
+                        } else {
+                            last_copy = Some((fingerprint, ev.timestamp));
+                        }
+                        watch_until = Some(Instant::now() + DOUBLE_COPY_WINDOW);
+                        prev_c_down = true;
                     }
+                    Ok(_) => {}
+                    Err(_) => break,
                 }
 
-                if let (Some(deadline), Some(kc_c)) = (watch_until, key_c) {
-                    if Instant::now() > deadline {
-                        watch_until = None;
-                    } else if let Ok(keymap) = conn
-                        .query_keymap()
-                        .ok()
-                        .and_then(|c| c.reply().ok())
-                        .ok_or(())
+                let (Some(deadline), Some(kc_c)) = (watch_until, key_c) else {
+                    continue;
+                };
+                if Instant::now() >= deadline {
+                    watch_until = None;
+                    handle.ctrl_held.store(false, Ordering::Relaxed);
+                    continue;
+                }
+                if let Some(keymap) = conn.query_keymap().ok().and_then(|c| c.reply().ok()) {
+                    let is_down = |kc: u8| (keymap.keys[(kc / 8) as usize] & (1 << (kc % 8))) != 0;
+                    let ctrl = ctrl_l.is_some_and(&is_down) || ctrl_r.is_some_and(&is_down);
+                    handle.ctrl_held.store(ctrl, Ordering::Relaxed);
+                    let c_down = is_down(kc_c);
+                    if ctrl
+                        && c_down
+                        && !prev_c_down
+                        && let Some((first, _)) = last_copy
+                        && let Ok(text) = handle.clipboard.read_background()
+                        && text_fingerprint(&text) == first
+                        && !handle.clipboard.is_recent_self_write(&text)
                     {
-                        let is_down = |kc: u8| -> bool {
-                            (keymap.keys[(kc / 8) as usize] & (1 << (kc % 8))) != 0
-                        };
-                        let ctrl = ctrl_l.is_some_and(&is_down) || ctrl_r.is_some_and(&is_down);
-                        handle.ctrl_held.store(ctrl, Ordering::Relaxed);
-                        let c_down = is_down(kc_c);
-                        if ctrl && c_down && !prev_c_down {
-                            if let Ok(text) = handle.clipboard.read_background()
-                                && !text.trim().is_empty()
-                                && !handle.clipboard.is_recent_self_write(&text)
-                            {
-                                last_copy = None;
-                                watch_until = None;
-                                handle.fire_if_new(Some(text));
-                            }
-                        }
-                        prev_c_down = c_down;
+                        last_copy = None;
+                        handle.fire_if_new(Some(text));
                     }
-                    std::thread::sleep(Duration::from_millis(25));
-                } else {
-                    match conn.wait_for_event() {
-                        Ok(Event::XfixesSelectionNotify(notify))
-                            if notify.subtype == xfixes::SelectionEvent::SET_SELECTION_OWNER =>
-                        {
-                            handle_selection(&mut last_copy, &mut watch_until, &mut prev_c_down);
-                        }
-                        Ok(_) => {}
-                        Err(_) => break,
+                    prev_c_down = c_down;
+                    if !ctrl && last_copy.is_none() {
+                        watch_until = None;
                     }
                 }
+                std::thread::sleep(Duration::from_millis(8));
             }
-            let _ = xproto::KEY_PRESS_EVENT;
+            handle.ctrl_held.store(false, Ordering::Relaxed);
         })
         .ok();
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::{self, Receiver};
+
+    fn listener(rt: &tokio::runtime::Runtime) -> (Arc<HotkeyHandle>, Receiver<Option<String>>) {
+        let (tx, rx) = mpsc::channel();
+        let handle = Arc::new(HotkeyHandle {
+            ctrl_held: AtomicBool::new(false),
+            runtime: rt.handle().clone(),
+            last_trigger: Mutex::new(None),
+            clipboard: ClipboardBridge::new(),
+            on_double_copy: Arc::new(move |text| {
+                let _ = tx.send(text);
+            }),
+        });
+        (handle, rx)
+    }
+
+    #[test]
+    fn suppress_duplicate_sources_but_keep_distinct_text() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (handle, rx) = listener(&rt);
+        for text in ["one", "one", "two"] {
+            handle.fire_if_new(Some(text.into()));
+        }
+        assert_eq!(rx.try_iter().flatten().collect::<Vec<_>>(), ["one", "two"]);
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and xclip"]
+    fn x11_clipboard_pairs() {
+        assert_eq!(std::env::var("DEEPL_TEST_XVFB").as_deref(), Ok("1"));
+        assert!(!crate::clipboard::is_wayland_session());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (handle, rx) = listener(&rt);
+        spawn_x11_watcher(handle.clone());
+        std::thread::sleep(Duration::from_millis(150));
+        let copy = |text: &str| {
+            use std::io::Write;
+            use std::process::{Command, Stdio};
+            let mut child = Command::new("xclip")
+                .args(["-selection", "clipboard"])
+                .stdin(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(text.as_bytes())
+                .unwrap();
+            assert!(child.wait().unwrap().success());
+            std::thread::sleep(Duration::from_millis(90));
+        };
+        copy("first");
+        copy("ikinci");
+        assert!(rx.try_recv().is_err());
+        copy("ikinci");
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(300))
+                .unwrap()
+                .as_deref(),
+            Some("ikinci")
+        );
+        copy("üçüncü");
+        copy("üçüncü");
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(300))
+                .unwrap()
+                .as_deref(),
+            Some("üçüncü")
+        );
+        // Some clients keep the same clipboard owner on the second Ctrl+C.
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{ConnectionExt as _, KEY_PRESS_EVENT, KEY_RELEASE_EVENT};
+        use x11rb::protocol::xtest::ConnectionExt as _;
+        let (conn, _) = x11rb::connect(None).unwrap();
+        let setup = conn.setup();
+        let map = conn
+            .get_keyboard_mapping(setup.min_keycode, setup.max_keycode - setup.min_keycode + 1)
+            .unwrap()
+            .reply()
+            .unwrap();
+        let code = |sym| {
+            setup.min_keycode
+                + map
+                    .keysyms
+                    .chunks(map.keysyms_per_keycode as usize)
+                    .position(|row| row.contains(&sym))
+                    .unwrap() as u8
+        };
+        let key = |event, sym| {
+            conn.xtest_fake_input(event, code(sym), 0, x11rb::NONE, 0, 0, 0)
+                .unwrap()
+                .check()
+                .unwrap();
+        };
+        key(KEY_PRESS_EVENT, 0xffe3);
+        key(KEY_PRESS_EVENT, 0x63);
+        copy("same owner");
+        key(KEY_RELEASE_EVENT, 0x63);
+        std::thread::sleep(Duration::from_millis(45));
+        key(KEY_PRESS_EVENT, 0x63);
+        std::thread::sleep(Duration::from_millis(45));
+        key(KEY_RELEASE_EVENT, 0x63);
+        key(KEY_RELEASE_EVENT, 0xffe3);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(300))
+                .unwrap()
+                .as_deref(),
+            Some("same owner")
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!handle.copy_modifier_held());
+
+        copy("slow");
+        std::thread::sleep(DOUBLE_COPY_WINDOW);
+        copy("slow");
+        handle.clipboard.write_persistent("self").unwrap();
+        copy("self");
+        assert!(rx.recv_timeout(Duration::from_millis(120)).is_err());
+    }
 }

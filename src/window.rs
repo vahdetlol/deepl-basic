@@ -172,8 +172,7 @@ impl ApplicationHandler<AppEvent> for WindowApp {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         if matches!(event, WindowEvent::Destroyed) {
-            if self.closing == Some(id)
-                || self.window.as_ref().is_some_and(|w| w.native.id() == id)
+            if self.closing == Some(id) || self.window.as_ref().is_some_and(|w| w.native.id() == id)
             {
                 self.window = None;
                 self.destroyed = true;
